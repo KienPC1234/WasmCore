@@ -115,6 +115,7 @@ val hostNativeLibName: String = nativeTargets.firstOrNull { it.first == hostPlat
 val rustRuntimeDir = rootProject.layout.projectDirectory.dir("rust-runtime")
 val nativesResourcesDir = layout.projectDirectory.dir("src/main/resources/natives")
 val exampleWasmDir = rootProject.layout.projectDirectory.dir("example-wasm")
+val exampleWasiDir = rootProject.layout.projectDirectory.dir("example-wasi")
 
 // ---------------------------------------------------------------------------
 // Native runtime: local dev mode (default) builds cargo and copies the host library
@@ -203,6 +204,7 @@ val jarTask = tasks.named<Jar>("jar") {
 
 val exampleWasmV1 = exampleWasmDir.file("target/wasm32-unknown-unknown/release/wasmcore_example.wasm")
 val exampleWasmV2 = exampleWasmDir.file("target-v2/wasm32-unknown-unknown/release/wasmcore_example.wasm")
+val exampleWasi = exampleWasiDir.file("target/wasm32-wasip1/release/wasmcore-example-wasi.wasm")
 
 val buildExampleWasm by tasks.registering(Exec::class) {
     group = "verification"
@@ -227,6 +229,16 @@ val buildExampleWasmV2 by tasks.registering(Exec::class) {
     outputs.file(exampleWasmV2)
 }
 
+val buildExampleWasi by tasks.registering(Exec::class) {
+    group = "verification"
+    description = "Builds example-wasi for wasm32-wasip1."
+    workingDir(exampleWasiDir.asFile)
+    commandLine("cargo", "build", "--release", "--target", "wasm32-wasip1")
+    inputs.file(exampleWasiDir.file("Cargo.toml"))
+    inputs.dir(exampleWasiDir.dir("src"))
+    outputs.file(exampleWasi)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -234,13 +246,14 @@ val buildExampleWasmV2 by tasks.registering(Exec::class) {
 tasks.named<Test>("test") {
     useJUnitPlatform()
 
-    dependsOn(buildExampleWasm, buildExampleWasmV2)
+    dependsOn(buildExampleWasm, buildExampleWasmV2, buildExampleWasi)
 
     systemProperty("wasmcore.test.wasm.v1", exampleWasmV1.asFile.absolutePath)
     systemProperty("wasmcore.test.wasm.v2", exampleWasmV2.asFile.absolutePath)
+    systemProperty("wasmcore.test.wasi", exampleWasi.asFile.absolutePath)
 
     // Re-run tests whenever the fixture binaries change.
-    inputs.files(exampleWasmV1, exampleWasmV2)
+    inputs.files(exampleWasmV1, exampleWasmV2, exampleWasi)
         .withPropertyName("exampleWasmBinaries")
         .withPathSensitivity(PathSensitivity.NONE)
 

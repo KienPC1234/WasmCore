@@ -79,6 +79,11 @@ public final class CompiledModule implements AutoCloseable {
         Objects.requireNonNull(options, "options");
         long compiledHandle = requireOpenHandle();
         HostBindings bindings = HostBindings.of(options.hostFunctions());
+        WasiOptions wasi = options.wasiOptions().orElse(null);
+        String[] empty = new String[0];
+        String[] wasiArgs = wasi == null ? empty : wasi.args().toArray(String[]::new);
+        String[] wasiEnvKeys = wasi == null ? empty : wasi.env().keySet().toArray(String[]::new);
+        String[] wasiEnvValues = wasi == null ? empty : wasi.env().values().toArray(String[]::new);
         long moduleHandle = NativeBindings.instantiateCompiled(
                 compiledHandle,
                 options.fuelLimit(),
@@ -86,7 +91,16 @@ public final class CompiledModule implements AutoCloseable {
                 options.memoryLimitBytes(),
                 bindings.modules(),
                 bindings.names(),
-                bindings.callbacks());
+                bindings.kinds(),
+                bindings.callbacks(),
+                wasi != null,
+                wasiArgs,
+                wasiEnvKeys,
+                wasiEnvValues,
+                wasi != null && wasi.captureOutput(),
+                wasi == null ? 0 : wasi.maxOutputBytes(),
+                wasi != null && wasi.allowClock(),
+                wasi != null && wasi.allowRandom());
         return new WasmModule(null, moduleHandle, options);
     }
 

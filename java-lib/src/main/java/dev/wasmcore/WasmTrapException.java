@@ -52,6 +52,8 @@ public class WasmTrapException extends WasmExecutionException {
         CANCELLED,
         /** A Java host function threw or could not be invoked. */
         HOST_FUNCTION,
+        /** A WASI guest called {@code proc_exit(code)}. */
+        EXIT,
         /** Any other trap or interruption. */
         OTHER;
 

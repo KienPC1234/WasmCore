@@ -4,12 +4,16 @@ import dev.wasmcore.internal.HostBindings;
 import dev.wasmcore.internal.NativeBindings;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -169,6 +173,43 @@ public final class WasmModule implements AutoCloseable {
     }
 
     /**
+     * Calls an exported function with signature {@code () -> i64}.
+     *
+     * @param funcName name of the exported function
+     * @return the {@code i64} result
+     * @throws WasmExecutionException if the export is missing, has a different signature,
+     *                                traps, runs out of fuel/time, a host function fails, or
+     *                                the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code funcName} is {@code null}
+     */
+    public long callLong(String funcName) {
+        Objects.requireNonNull(funcName, "funcName");
+        long current = requireOpenHandle();
+        return guarded(current, "callLong", () -> NativeBindings.callLong0(current, funcName));
+    }
+
+    /**
+     * Calls an exported function with signature {@code (i64) -> i64}.
+     *
+     * @param funcName name of the exported function
+     * @param a        the {@code i64} argument
+     * @return the {@code i64} result
+     * @throws WasmExecutionException if the export is missing, has a different signature,
+     *                                traps, runs out of fuel/time, a host function fails, or
+     *                                the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code funcName} is {@code null}
+     */
+    public long callLong(String funcName, long a) {
+        Objects.requireNonNull(funcName, "funcName");
+        long current = requireOpenHandle();
+        return guarded(current, "callLong", () -> NativeBindings.callLong1(current, funcName, a));
+    }
+
+    /**
      * Calls an exported function with signature {@code (i64, i64) -> i64}.
      *
      * @param funcName name of the exported function
@@ -186,6 +227,43 @@ public final class WasmModule implements AutoCloseable {
         Objects.requireNonNull(funcName, "funcName");
         long current = requireOpenHandle();
         return guarded(current, "callLong", () -> NativeBindings.callLong(current, funcName, a, b));
+    }
+
+    /**
+     * Calls an exported function with signature {@code () -> f64}.
+     *
+     * @param funcName name of the exported function
+     * @return the {@code f64} result
+     * @throws WasmExecutionException if the export is missing, has a different signature,
+     *                                traps, runs out of fuel/time, a host function fails, or
+     *                                the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code funcName} is {@code null}
+     */
+    public double callDouble(String funcName) {
+        Objects.requireNonNull(funcName, "funcName");
+        long current = requireOpenHandle();
+        return guarded(current, "callDouble", () -> NativeBindings.callDouble0(current, funcName));
+    }
+
+    /**
+     * Calls an exported function with signature {@code (f64) -> f64}.
+     *
+     * @param funcName name of the exported function
+     * @param a        the {@code f64} argument
+     * @return the {@code f64} result
+     * @throws WasmExecutionException if the export is missing, has a different signature,
+     *                                traps, runs out of fuel/time, a host function fails, or
+     *                                the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code funcName} is {@code null}
+     */
+    public double callDouble(String funcName, double a) {
+        Objects.requireNonNull(funcName, "funcName");
+        long current = requireOpenHandle();
+        return guarded(current, "callDouble", () -> NativeBindings.callDouble1(current, funcName, a));
     }
 
     /**
@@ -222,6 +300,88 @@ public final class WasmModule implements AutoCloseable {
         Objects.requireNonNull(name, "name");
         long current = requireOpenHandle();
         return guarded(current, "hasExport", () -> NativeBindings.hasExport(current, name));
+    }
+
+    /**
+     * Dynamically calls an exported function with any combination of {@code i32},
+     * {@code i64}, {@code f32} and {@code f64} arguments and results, including
+     * multi-value results.
+     *
+     * <p>Arguments are boxed as {@link Integer} (i32), {@link Long} (i64), {@link Float}
+     * (f32) or {@link Double} (f64); results are returned boxed in the same set of types,
+     * in declaration order. Void functions return an empty array. The call is checked
+     * against the export's signature before execution, so wrong argument counts or types
+     * produce a descriptive {@link WasmExecutionException}. The same fuel budget, timeout,
+     * cancellation and trap classification as the typed call methods apply.
+     *
+     * @param funcName name of the exported function
+     * @param args     boxed arguments matching the export's parameter types
+     * @return the boxed results (empty for {@code () -> ()})
+     * @throws IllegalArgumentException if an argument is not {@code Integer}, {@code Long},
+     *                                  {@code Float} or {@code Double}
+     * @throws WasmExecutionException   if the export is missing, the argument count or types
+     *                                  do not match its signature, it uses unsupported value
+     *                                  types, it traps/runs out of fuel or time, a host
+     *                                  function fails, or the handle is no longer loaded
+     * @throws IllegalStateException    if this module has been closed or is already
+     *                                  executing on the calling thread
+     * @throws NullPointerException     if {@code funcName} or {@code args} is {@code null}
+     *                                  (or an element is {@code null})
+     */
+    public Object[] call(String funcName, Object... args) {
+        Objects.requireNonNull(funcName, "funcName");
+        Objects.requireNonNull(args, "args");
+        for (int i = 0; i < args.length; i++) {
+            Object arg = args[i];
+            if (!(arg instanceof Integer || arg instanceof Long || arg instanceof Float || arg instanceof Double)) {
+                throw new IllegalArgumentException("argument " + i + " has unsupported type "
+                        + (arg == null ? "null" : arg.getClass().getName())
+                        + " (expected Integer, Long, Float or Double)");
+            }
+        }
+        long current = requireOpenHandle();
+        return guarded(current, "call", () -> NativeBindings.callGeneric(current, funcName, args));
+    }
+
+    /**
+     * Describes every export of the current instance: functions with their full
+     * signatures, linear memory, tables and globals. Reflects hot reloads.
+     *
+     * @return immutable list of exports sorted by name
+     * @throws WasmExecutionException if the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     */
+    public List<WasmExport> exports() {
+        long current = requireOpenHandle();
+        String[] encoded = guarded(current, "exports", () -> NativeBindings.exports(current));
+        return decodeList(encoded, WasmExport::parse);
+    }
+
+    /**
+     * Describes every import of the current instance (module, name, kind and type).
+     * Reflects hot reloads.
+     *
+     * @return immutable list of imports sorted by module and name
+     * @throws WasmExecutionException if the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     */
+    public List<WasmImport> imports() {
+        long current = requireOpenHandle();
+        String[] encoded = guarded(current, "imports", () -> NativeBindings.imports(current));
+        return decodeList(encoded, WasmImport::parse);
+    }
+
+    private static <T> List<T> decodeList(String[] encoded, Function<String, T> parser) {
+        if (encoded == null) {
+            return List.of();
+        }
+        List<T> result = new ArrayList<>(encoded.length);
+        for (String line : encoded) {
+            result.add(parser.apply(line));
+        }
+        return List.copyOf(result);
     }
 
     // ------------------------------------------------------------------
@@ -467,6 +627,11 @@ public final class WasmModule implements AutoCloseable {
     }
 
     private boolean reloadFromBytes(long current, byte[] wasmBytes) {
+        WasiOptions wasi = options.wasiOptions().orElse(null);
+        String[] empty = new String[0];
+        String[] wasiArgs = wasi == null ? empty : wasi.args().toArray(String[]::new);
+        String[] wasiEnvKeys = wasi == null ? empty : wasi.env().keySet().toArray(String[]::new);
+        String[] wasiEnvValues = wasi == null ? empty : wasi.env().values().toArray(String[]::new);
         return guarded(current, "hotReload", () -> NativeBindings.reload(
                 current,
                 wasmBytes,
@@ -476,7 +641,62 @@ public final class WasmModule implements AutoCloseable {
                 options.maxModuleBytes(),
                 hostBindings.modules(),
                 hostBindings.names(),
-                hostBindings.callbacks()));
+                hostBindings.kinds(),
+                hostBindings.callbacks(),
+                wasi != null,
+                wasiArgs,
+                wasiEnvKeys,
+                wasiEnvValues,
+                wasi != null && wasi.captureOutput(),
+                wasi == null ? 0 : wasi.maxOutputBytes(),
+                wasi != null && wasi.allowClock(),
+                wasi != null && wasi.allowRandom()));
+    }
+
+    /**
+     * Drains and returns bytes written to WASI stdout ({@code fd 1}) since the last drain.
+     *
+     * <p>Returns an empty array if WASI is disabled or {@link WasiOptions#captureOutput()}
+     * is {@code false}.
+     *
+     * @return captured stdout bytes
+     * @throws IllegalStateException if this module has been closed or is executing on this thread
+     */
+    public byte[] drainStdout() {
+        long current = requireOpenHandle();
+        return guarded(current, "drainStdout", () -> NativeBindings.drainStdout(current));
+    }
+
+    /**
+     * Drains and returns bytes written to WASI stderr ({@code fd 2}) since the last drain.
+     *
+     * <p>Returns an empty array if WASI is disabled or {@link WasiOptions#captureOutput()}
+     * is {@code false}.
+     *
+     * @return captured stderr bytes
+     * @throws IllegalStateException if this module has been closed or is executing on this thread
+     */
+    public byte[] drainStderr() {
+        long current = requireOpenHandle();
+        return guarded(current, "drainStderr", () -> NativeBindings.drainStderr(current));
+    }
+
+    /**
+     * Convenience wrapper around {@link #drainStdout()} decoded as UTF-8.
+     *
+     * @return captured stdout text
+     */
+    public String drainStdoutUtf8() {
+        return new String(drainStdout(), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Convenience wrapper around {@link #drainStderr()} decoded as UTF-8.
+     *
+     * @return captured stderr text
+     */
+    public String drainStderrUtf8() {
+        return new String(drainStderr(), StandardCharsets.UTF_8);
     }
 
     /**

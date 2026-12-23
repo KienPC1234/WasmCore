@@ -7,8 +7,8 @@ import java.nio.ByteBuffer;
  *
  * <p><strong>Internal API.</strong> Use {@link dev.wasmcore.WasmCore},
  * {@link dev.wasmcore.CompiledModule}, {@link dev.wasmcore.WasmModule},
- * {@link dev.wasmcore.WasmModuleOptions} and {@link dev.wasmcore.WasmHostFunction}
- * instead of calling these methods directly.
+ * {@link dev.wasmcore.WasmModuleOptions} and the public callback interfaces instead of
+ * calling these methods directly.
  *
  * <p>Every method returns a neutral value ({@code 0}, {@code false}, {@code null} or
  * nothing) and leaves a pending typed {@code dev.wasmcore.WasmExecutionException}
@@ -32,9 +32,10 @@ public final class NativeBindings {
      * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
      * @param memoryLimitBytes linear-memory limit in bytes
      * @param maxModuleBytes   maximum accepted module size in bytes
-     * @param hostModules      import module names, parallel to {@code hostNames}/{@code hostCallbacks}
+     * @param hostModules      import module names, parallel to the other host arrays
      * @param hostNames        import function names
-     * @param hostCallbacks    Java objects with an {@code int invoke(int, int)} method
+     * @param hostKinds        callback signature codes (see {@code HostBindings})
+     * @param hostCallbacks    Java callback objects
      * @return a positive handle, or {@code 0} if an exception was thrown
      */
     public static native long load(
@@ -45,7 +46,16 @@ public final class NativeBindings {
             long maxModuleBytes,
             String[] hostModules,
             String[] hostNames,
-            Object[] hostCallbacks);
+            int[] hostKinds,
+            Object[] hostCallbacks,
+            boolean wasiEnabled,
+            String[] wasiArgs,
+            String[] wasiEnvKeys,
+            String[] wasiEnvValues,
+            boolean wasiCaptureOutput,
+            int wasiMaxOutputBytes,
+            boolean wasiAllowClock,
+            boolean wasiAllowRandom);
 
     /**
      * Compiles {@code wasmBytes} and atomically swaps it into the slot behind
@@ -60,7 +70,8 @@ public final class NativeBindings {
      * @param maxModuleBytes   maximum accepted module size in bytes
      * @param hostModules      import module names
      * @param hostNames        import function names
-     * @param hostCallbacks    Java objects with an {@code int invoke(int, int)} method
+     * @param hostKinds        callback signature codes
+     * @param hostCallbacks    Java callback objects
      * @return {@code true} if the instance was swapped, {@code false} if the handle is
      *         not loaded; {@code false} with a pending exception if compilation failed
      */
@@ -73,7 +84,16 @@ public final class NativeBindings {
             long maxModuleBytes,
             String[] hostModules,
             String[] hostNames,
-            Object[] hostCallbacks);
+            int[] hostKinds,
+            Object[] hostCallbacks,
+            boolean wasiEnabled,
+            String[] wasiArgs,
+            String[] wasiEnvKeys,
+            String[] wasiEnvValues,
+            boolean wasiCaptureOutput,
+            int wasiMaxOutputBytes,
+            boolean wasiAllowClock,
+            boolean wasiAllowRandom);
 
     /**
      * Compiles a module without instantiating it and returns a compiled-module handle
@@ -94,7 +114,8 @@ public final class NativeBindings {
      * @param memoryLimitBytes linear-memory limit in bytes
      * @param hostModules      import module names
      * @param hostNames        import function names
-     * @param hostCallbacks    Java objects with an {@code int invoke(int, int)} method
+     * @param hostKinds        callback signature codes
+     * @param hostCallbacks    Java callback objects
      * @return a positive module handle, or {@code 0} if an exception was thrown
      */
     public static native long instantiateCompiled(
@@ -104,7 +125,32 @@ public final class NativeBindings {
             long memoryLimitBytes,
             String[] hostModules,
             String[] hostNames,
-            Object[] hostCallbacks);
+            int[] hostKinds,
+            Object[] hostCallbacks,
+            boolean wasiEnabled,
+            String[] wasiArgs,
+            String[] wasiEnvKeys,
+            String[] wasiEnvValues,
+            boolean wasiCaptureOutput,
+            int wasiMaxOutputBytes,
+            boolean wasiAllowClock,
+            boolean wasiAllowRandom);
+
+    /**
+     * Drains and returns captured WASI stdout bytes for {@code handle}.
+     *
+     * @param handle the module handle
+     * @return captured bytes (empty if WASI or capture is disabled)
+     */
+    public static native byte[] drainStdout(long handle);
+
+    /**
+     * Drains and returns captured WASI stderr bytes for {@code handle}.
+     *
+     * @param handle the module handle
+     * @return captured bytes (empty if WASI or capture is disabled)
+     */
+    public static native byte[] drainStderr(long handle);
 
     /**
      * Releases a compiled-module handle. Instances already created from it keep working.
@@ -170,6 +216,25 @@ public final class NativeBindings {
     public static native int callInt(long handle, String funcName, int a, int b);
 
     /**
+     * Calls an exported {@code () -> i64} function.
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     * @return the function result, or {@code 0} if an exception was thrown
+     */
+    public static native long callLong0(long handle, String funcName);
+
+    /**
+     * Calls an exported {@code (i64) -> i64} function.
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     * @param a        the {@code i64} argument
+     * @return the function result, or {@code 0} if an exception was thrown
+     */
+    public static native long callLong1(long handle, String funcName, long a);
+
+    /**
      * Calls an exported {@code (i64, i64) -> i64} function.
      *
      * @param handle   the module handle
@@ -179,6 +244,25 @@ public final class NativeBindings {
      * @return the function result, or {@code 0} if an exception was thrown
      */
     public static native long callLong(long handle, String funcName, long a, long b);
+
+    /**
+     * Calls an exported {@code () -> f64} function.
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     * @return the function result, or {@code 0.0} if an exception was thrown
+     */
+    public static native double callDouble0(long handle, String funcName);
+
+    /**
+     * Calls an exported {@code (f64) -> f64} function.
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     * @param a        the {@code f64} argument
+     * @return the function result, or {@code 0.0} if an exception was thrown
+     */
+    public static native double callDouble1(long handle, String funcName, double a);
 
     /**
      * Calls an exported {@code (f64, f64) -> f64} function.
@@ -192,6 +276,19 @@ public final class NativeBindings {
     public static native double callDouble(long handle, String funcName, double a, double b);
 
     /**
+     * Dynamically calls an exported function with any combination of {@code i32},
+     * {@code i64}, {@code f32} and {@code f64} parameters and results (including
+     * multi-value results).
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     * @param args     boxed arguments ({@code Integer}, {@code Long}, {@code Float}, {@code Double})
+     * @return the boxed results in declaration order (empty for void functions), or
+     *         {@code null} if an exception was thrown
+     */
+    public static native Object[] callGeneric(long handle, String funcName, Object[] args);
+
+    /**
      * Reports whether the module exports a function or other item with this name.
      *
      * @param handle the module handle
@@ -199,6 +296,22 @@ public final class NativeBindings {
      * @return {@code true} if the export exists; {@code false} otherwise (or on error)
      */
     public static native boolean hasExport(long handle, String name);
+
+    /**
+     * Describes every export of the module.
+     *
+     * @param handle the module handle
+     * @return encoded export descriptions, or {@code null} if an exception was thrown
+     */
+    public static native String[] exports(long handle);
+
+    /**
+     * Describes every import of the module.
+     *
+     * @param handle the module handle
+     * @return encoded import descriptions, or {@code null} if an exception was thrown
+     */
+    public static native String[] imports(long handle);
 
     /**
      * Copies bytes out of the module's exported linear memory ({@code memory}).
@@ -271,4 +384,31 @@ public final class NativeBindings {
             ByteBuffer output,
             int outputOffset,
             int outputLength);
+
+    /**
+     * Reads bytes from the linear memory of the guest call currently suspended in a
+     * memory-aware host callback on this thread (used by {@code WasmHostContext}).
+     *
+     * @param offset wasm pointer to start reading at
+     * @param length number of bytes to read
+     * @return a new array with the bytes, or {@code null} if an exception was thrown
+     */
+    public static native byte[] hostReadMemory(int offset, int length);
+
+    /**
+     * Writes bytes into the linear memory of the guest call currently suspended in a
+     * memory-aware host callback on this thread (used by {@code WasmHostContext}).
+     *
+     * @param offset wasm pointer to start writing at
+     * @param data   bytes to write
+     */
+    public static native void hostWriteMemory(int offset, byte[] data);
+
+    /**
+     * Returns the linear-memory size of the guest call currently suspended in a
+     * memory-aware host callback on this thread (used by {@code WasmHostContext}).
+     *
+     * @return memory size in bytes, or {@code 0} if an exception was thrown
+     */
+    public static native long hostMemorySize();
 }

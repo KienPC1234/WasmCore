@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Immutable per-module configuration used when loading (and hot-reloading) a module:
@@ -51,25 +52,29 @@ public final class WasmModuleOptions {
             DEFAULT_MEMORY_LIMIT_BYTES,
             NO_TIMEOUT,
             DEFAULT_MAX_MODULE_BYTES,
-            List.of());
+            List.of(),
+            null);
 
     private final long fuelLimit;
     private final long memoryLimitBytes;
     private final long timeoutMillis;
     private final long maxModuleBytes;
     private final List<HostFunctionBinding> hostFunctions;
+    private final WasiOptions wasiOptions;
 
     private WasmModuleOptions(
             long fuelLimit,
             long memoryLimitBytes,
             long timeoutMillis,
             long maxModuleBytes,
-            List<HostFunctionBinding> hostFunctions) {
+            List<HostFunctionBinding> hostFunctions,
+            WasiOptions wasiOptions) {
         this.fuelLimit = fuelLimit;
         this.memoryLimitBytes = memoryLimitBytes;
         this.timeoutMillis = timeoutMillis;
         this.maxModuleBytes = maxModuleBytes;
         this.hostFunctions = hostFunctions;
+        this.wasiOptions = wasiOptions;
     }
 
     /**
@@ -132,6 +137,40 @@ public final class WasmModuleOptions {
     }
 
     /**
+     * Returns the opt-in WASI Preview 1 configuration, or empty if WASI is disabled
+     * (the default).
+     *
+     * @return optional WASI options
+     */
+    public Optional<WasiOptions> wasiOptions() {
+        return Optional.ofNullable(wasiOptions);
+    }
+
+    /**
+     * Returns a copy of these options with WASI Preview 1 enabled using the supplied
+     * {@link WasiOptions}.
+     *
+     * @param wasiOptions WASI configuration to enable
+     * @return updated options (this instance is not modified)
+     * @throws NullPointerException if {@code wasiOptions} is {@code null}
+     */
+    public WasmModuleOptions withWasi(WasiOptions wasiOptions) {
+        Objects.requireNonNull(wasiOptions, "wasiOptions");
+        return new WasmModuleOptions(
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
+    }
+
+    /**
+     * Returns a copy of these options with WASI Preview 1 disabled.
+     *
+     * @return updated options (this instance is not modified)
+     */
+    public WasmModuleOptions withoutWasi() {
+        return new WasmModuleOptions(
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, null);
+    }
+
+    /**
      * Returns a copy of these options with a different per-call fuel budget.
      *
      * @param fuelLimit positive number of Wasmtime fuel units granted to each call
@@ -142,7 +181,7 @@ public final class WasmModuleOptions {
         if (fuelLimit <= 0) {
             throw new IllegalArgumentException("fuelLimit must be positive, got " + fuelLimit);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
     }
 
     /**
@@ -161,7 +200,7 @@ public final class WasmModuleOptions {
             throw new IllegalArgumentException("memoryLimitBytes must be between 1 and "
                     + MAX_MEMORY_LIMIT_BYTES + ", got " + memoryLimitBytes);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
     }
 
     /**
@@ -203,7 +242,7 @@ public final class WasmModuleOptions {
         if (timeoutMillis < 0) {
             throw new IllegalArgumentException("timeoutMillis must not be negative, got " + timeoutMillis);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
     }
 
     /**
@@ -221,7 +260,7 @@ public final class WasmModuleOptions {
         if (maxModuleBytes <= 0) {
             throw new IllegalArgumentException("maxModuleBytes must be positive, got " + maxModuleBytes);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
     }
 
     /**
@@ -237,7 +276,7 @@ public final class WasmModuleOptions {
         updated.addAll(hostFunctions);
         updated.add(binding);
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, List.copyOf(updated));
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, List.copyOf(updated), wasiOptions);
     }
 
     /**
@@ -254,12 +293,77 @@ public final class WasmModuleOptions {
         return withHostFunction(HostFunctionBinding.of(module, name, function));
     }
 
+    /**
+     * Returns a copy of these options with one more host-function binding for an
+     * {@code (i64, i64) -> i64} guest import.
+     *
+     * @param module   import module name, for example {@code "env"}
+     * @param name     import function name
+     * @param function Java callback with signature {@code (i64, i64) -> i64}
+     * @return updated options (this instance is not modified)
+     * @throws NullPointerException     if any argument is {@code null}
+     * @throws IllegalArgumentException if {@code module} or {@code name} is empty
+     */
+    public WasmModuleOptions withLongHostFunction(String module, String name, WasmHostFunctionLong function) {
+        return withHostFunction(HostFunctionBinding.ofLong(module, name, function));
+    }
+
+    /**
+     * Returns a copy of these options with one more host-function binding for an
+     * {@code (f64, f64) -> f64} guest import.
+     *
+     * @param module   import module name
+     * @param name     import function name
+     * @param function Java callback with signature {@code (f64, f64) -> f64}
+     * @return updated options (this instance is not modified)
+     * @throws NullPointerException     if any argument is {@code null}
+     * @throws IllegalArgumentException if {@code module} or {@code name} is empty
+     */
+    public WasmModuleOptions withDoubleHostFunction(String module, String name, WasmHostFunctionDouble function) {
+        return withHostFunction(HostFunctionBinding.ofDouble(module, name, function));
+    }
+
+    /**
+     * Returns a copy of these options with one more host-function binding for an
+     * {@code (i32, i32) -> ()} guest import.
+     *
+     * @param module   import module name
+     * @param name     import function name
+     * @param function Java callback with signature {@code (i32, i32) -> void}
+     * @return updated options (this instance is not modified)
+     * @throws NullPointerException     if any argument is {@code null}
+     * @throws IllegalArgumentException if {@code module} or {@code name} is empty
+     */
+    public WasmModuleOptions withVoidHostFunction(String module, String name, WasmHostFunctionVoid function) {
+        return withHostFunction(HostFunctionBinding.ofVoid(module, name, function));
+    }
+
+    /**
+     * Returns a copy of these options with one more memory-aware host-function binding
+     * for an {@code (i32, i32) -> i32} guest import.
+     *
+     * <p>The callback receives a {@link WasmHostContext} to read and write the calling
+     * guest's linear memory (for example to exchange strings or byte buffers).
+     *
+     * @param module   import module name
+     * @param name     import function name
+     * @param function Java callback with signature
+     *                 {@code (WasmHostContext, i32, i32) -> i32}
+     * @return updated options (this instance is not modified)
+     * @throws NullPointerException     if any argument is {@code null}
+     * @throws IllegalArgumentException if {@code module} or {@code name} is empty
+     */
+    public WasmModuleOptions withMemoryHostFunction(String module, String name, WasmHostFunctionWithMemory function) {
+        return withHostFunction(HostFunctionBinding.ofMemory(module, name, function));
+    }
+
     @Override
     public String toString() {
         return "WasmModuleOptions[fuelLimit=" + fuelLimit
                 + ", memoryLimitBytes=" + memoryLimitBytes
                 + ", timeoutMillis=" + timeoutMillis
                 + ", maxModuleBytes=" + maxModuleBytes
-                + ", hostFunctions=" + hostFunctions + "]";
+                + ", hostFunctions=" + hostFunctions
+                + ", wasiOptions=" + wasiOptions + "]";
     }
 }

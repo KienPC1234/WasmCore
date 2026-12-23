@@ -148,6 +148,11 @@ public final class WasmCore {
     private static WasmModule loadModuleInternal(Path wasmPath, byte[] wasmBytes, WasmModuleOptions options) {
         NativeLoader.ensureLoaded();
         HostBindings bindings = HostBindings.of(options.hostFunctions());
+        WasiOptions wasi = options.wasiOptions().orElse(null);
+        String[] empty = new String[0];
+        String[] wasiArgs = wasi == null ? empty : wasi.args().toArray(String[]::new);
+        String[] wasiEnvKeys = wasi == null ? empty : wasi.env().keySet().toArray(String[]::new);
+        String[] wasiEnvValues = wasi == null ? empty : wasi.env().values().toArray(String[]::new);
         long handle = NativeBindings.load(
                 wasmBytes,
                 options.fuelLimit(),
@@ -156,7 +161,16 @@ public final class WasmCore {
                 options.maxModuleBytes(),
                 bindings.modules(),
                 bindings.names(),
-                bindings.callbacks());
+                bindings.kinds(),
+                bindings.callbacks(),
+                wasi != null,
+                wasiArgs,
+                wasiEnvKeys,
+                wasiEnvValues,
+                wasi != null && wasi.captureOutput(),
+                wasi == null ? 0 : wasi.maxOutputBytes(),
+                wasi != null && wasi.allowClock(),
+                wasi != null && wasi.allowRandom());
         return new WasmModule(wasmPath, handle, options);
     }
 
