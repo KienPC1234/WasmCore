@@ -126,7 +126,6 @@ pub(crate) struct Metadata {
     pub(crate) host_context: Method,
     pub(crate) throwable_string: Method,
     pub(crate) consumer_accept: Method,
-    pub(crate) buffer_read_only: Method,
     pub(crate) integer: BoxedNumber,
     pub(crate) long: BoxedNumber,
     pub(crate) float: BoxedNumber,
@@ -137,7 +136,7 @@ pub(crate) struct Metadata {
 
 impl Metadata {
     pub(crate) fn new(env: &mut Env) -> Result<Self> {
-        use Primitive::{Boolean, Double, Float, Int, Long, Void};
+        use Primitive::{Double, Float, Int, Long, Void};
         use jni::signature::JavaType::{Array, Object, Primitive as P};
         fn constructor(env: &mut Env, class: &str, signature: &str) -> Result<Method> {
             Method::new(
@@ -167,7 +166,6 @@ impl Metadata {
                 "(Ljava/lang/Object;)V",
                 P(Void),
             )?,
-            buffer_read_only: Method::new(env, "java/nio/Buffer", "isReadOnly", "()Z", P(Boolean))?,
             integer: BoxedNumber::new(env, "java/lang/Integer", "intValue", Int, "I")?,
             long: BoxedNumber::new(env, "java/lang/Long", "longValue", Long, "J")?,
             float: BoxedNumber::new(env, "java/lang/Float", "floatValue", Float, "F")?,

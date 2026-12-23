@@ -108,7 +108,7 @@ public final class CompiledModule implements AutoCloseable {
                 wasi == null ? null : wasi.onStdout().orElse(null),
                 wasi == null ? null : wasi.onStderr().orElse(null),
                 options.debugInfo());
-        return new WasmModule(null, moduleHandle, options);
+        return new WasmModule(null, moduleHandle, options, bindings);
     }
 
     /**

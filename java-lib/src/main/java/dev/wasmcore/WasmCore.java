@@ -178,7 +178,7 @@ public final class WasmCore {
                 wasi == null ? null : wasi.onStderr().orElse(null),
                 options.cacheDirectory().map(Path::toString).orElse(null),
                 options.debugInfo());
-        return new WasmModule(wasmPath, handle, options);
+        return new WasmModule(wasmPath, handle, options, bindings);
     }
 
     // ------------------------------------------------------------------

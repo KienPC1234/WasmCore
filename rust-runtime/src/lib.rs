@@ -487,6 +487,16 @@ struct ExternInfo {
     signature: String,
 }
 
+fn val_types_equal(left: &ValType, right: &ValType) -> bool {
+    matches!(
+        (left, right),
+        (ValType::I32, ValType::I32)
+            | (ValType::I64, ValType::I64)
+            | (ValType::F32, ValType::F32)
+            | (ValType::F64, ValType::F64)
+    )
+}
+
 fn describe_func_type(ty: &FuncType) -> String {
     let params: Vec<String> = ty.params().map(|param| param.to_string()).collect();
     let results: Vec<String> = ty.results().map(|result| result.to_string()).collect();
@@ -1094,30 +1104,29 @@ impl WasmInstance {
                 anyhow!("failed to resolve export `{func_name}`: no exported function with that name")
             })?;
         let ty = func.ty(&self.store);
-        let signature = describe_func_type(&ty);
-        let params: Vec<ValType> = ty.params().collect();
-        let results: Vec<ValType> = ty.results().collect();
-
-        if params.len() != args.len() {
+        let param_count = ty.params().len();
+        if param_count != args.len() {
+            let signature = describe_func_type(&ty);
             bail!(
                 "export `{func_name}` has signature {signature}, but {} argument(s) were supplied",
                 args.len()
             );
         }
-        for (index, (expected, supplied)) in params.iter().zip(args.iter()).enumerate() {
+        for (index, (expected, supplied)) in ty.params().zip(args.iter()).enumerate() {
             let supplied_type = from_wasmtime(supplied.ty(&self.store))
                 .with_context(|| format!("failed to inspect argument {index}"))?;
-            // `ValType` does not implement `PartialEq`; its `Display` form is canonical.
-            if supplied_type.to_string() != expected.to_string() {
+            if !val_types_equal(&supplied_type, &expected) {
+                let signature = describe_func_type(&ty);
                 bail!(
                     "export `{func_name}` has signature {signature}, but argument {index} has type {supplied_type} (expected {expected})"
                 );
             }
         }
 
-        let mut results_buffer: Vec<Val> = Vec::with_capacity(results.len());
-        for result in &results {
-            results_buffer.push(default_val(result).with_context(|| {
+        let mut results_buffer: Vec<Val> = Vec::with_capacity(ty.results().len());
+        for result in ty.results() {
+            results_buffer.push(default_val(&result).with_context(|| {
+                let signature = describe_func_type(&ty);
                 format!(
                     "export `{func_name}` ({signature}) uses a result type that is not supported by call(): `{result}` (only i32, i64, f32 and f64 are supported)"
                 )
@@ -2884,10 +2893,6 @@ fn call_bytes_direct_impl(
 
     let input_capacity = direct_buffer_capacity(env, input_buffer, "input")?;
     let output_capacity = direct_buffer_capacity(env, output_buffer, "output")?;
-    // SAFETY: the argument is a ByteBuffer, a subclass of Buffer.
-    if unsafe { metadata().buffer_read_only.call(env, output_buffer, []) }?.z()? {
-        bail!("output ByteBuffer must be writable");
-    }
     let input_end = input_offset
         .checked_add(input_length)
         .context("input buffer range overflow")?;

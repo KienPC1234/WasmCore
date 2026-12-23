@@ -106,10 +106,10 @@ public final class WasmModule implements AutoCloseable {
     private final HostBindings hostBindings;
     private final AtomicLong handle;
 
-    WasmModule(Path wasmPath, long handle, WasmModuleOptions options) {
+    WasmModule(Path wasmPath, long handle, WasmModuleOptions options, HostBindings hostBindings) {
         this.wasmPath = wasmPath == null ? null : wasmPath.toAbsolutePath().normalize();
         this.options = Objects.requireNonNull(options, "options");
-        this.hostBindings = HostBindings.of(options.hostFunctions());
+        this.hostBindings = Objects.requireNonNull(hostBindings, "hostBindings");
         if (handle == CLOSED) {
             throw new IllegalArgumentException("handle must not be 0");
         }
