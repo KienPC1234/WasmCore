@@ -29,7 +29,7 @@ import java.util.stream.Stream;
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
-@State(Scope.Benchmark)
+@State(Scope.Thread)
 public class TerrainBenchmark {
 
     private static final long SEED = 0xCAFE_BABE_1234_5678L;
@@ -118,7 +118,8 @@ public class TerrainBenchmark {
         int cx = chunkCounter++;
         TerrainGenerator.writeInput(SEED, cx, cx ^ 0x5A, directIn);
         directOut.clear();
-        return module.callBytes("generate_chunk", directIn, directOut);
+        int written = module.callBytes("generate_chunk", directIn, directOut);
+        return written ^ directOut.get(0) ^ directOut.get(written - 1);
     }
 
     @Benchmark
@@ -126,7 +127,8 @@ public class TerrainBenchmark {
         int cx = chunkCounter++;
         TerrainGenerator.writeInput(SEED, cx, cx ^ 0x5A, directIn);
         directOut.clear();
-        return unlimitedGenerateChunk.callBytes(directIn, directOut);
+        int written = unlimitedGenerateChunk.callBytes(directIn, directOut);
+        return written ^ directOut.get(0) ^ directOut.get(written - 1);
     }
 
     @Benchmark

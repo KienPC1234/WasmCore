@@ -22,8 +22,9 @@ import java.util.function.Function;
  * {@link #withModule(Duration, Function)}, {@link #tryWithModule(Function)}, or
  * {@link #withModuleVoid(Consumer)}:
  * <pre>{@code
- * try (CompiledModule compiled = WasmCore.compileResource(loader, "assets/mymod/wasm/gen.wasm");
- *      WasmModulePool pool = WasmModulePool.create(compiled, WasmModuleOptions.trustedCompute(), 4)) {
+ * WasmModuleOptions options = WasmModuleOptions.trustedCompute();
+ * try (CompiledModule compiled = WasmCore.compileResource(loader, "assets/mymod/wasm/gen.wasm", options);
+ *      WasmModulePool pool = WasmModulePool.create(compiled, options, 4)) {
  *     pool.prewarm(4);
  *     int value = pool.withModule(mod -> mod.callInt("compute", x, z));
  * }

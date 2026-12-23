@@ -12,7 +12,7 @@
 //! corrupted files fall back silently to normal compilation and overwrite the bad entry.
 
 use std::fs::{self, File};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,20 +20,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use wasmtime::{Engine, Module};
 
-use crate::{from_wasmtime, load_failure};
+use crate::{from_wasmtime, load_failure, wasmtime_dependency_line};
 
-const CACHE_SCHEMA_VERSION: &str = "v2";
+const CACHE_SCHEMA_VERSION: &str = "v3";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Extracts the `wasmtime = ...` specification line from `Cargo.toml` at compile time
+/// Reads the Wasmtime dependency specification from the manifest embedded at build time
 /// so any Wasmtime version bump automatically invalidates stale cache entries.
 fn wasmtime_version_tag() -> &'static str {
-    let manifest = include_str!("../Cargo.toml");
-    manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with("wasmtime"))
-        .unwrap_or("wasmtime=unknown")
+    wasmtime_dependency_line(include_str!("../Cargo.toml")).unwrap_or("wasmtime=unknown")
 }
 
 /// Computes the hex-encoded SHA-256 cache key for `(wasm_bytes, engine flags, platform)`.
@@ -50,9 +46,7 @@ pub(crate) fn cache_key_hex(engine: &Engine, wasm_bytes: &[u8]) -> String {
     hasher.update(b"-");
     hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update(b"\n");
-    let mut compatibility = DefaultHasher::new();
-    engine.precompile_compatibility_hash().hash(&mut compatibility);
-    hasher.update(&compatibility.finish().to_le_bytes());
+    engine.precompile_compatibility_hash().hash(&mut hasher);
     hasher.update(b"\n");
     hasher.update(&(wasm_bytes.len() as u64).to_le_bytes());
     hasher.update(wasm_bytes);
@@ -161,6 +155,7 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[derive(Clone)]
 struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -281,6 +276,18 @@ impl Sha256 {
     }
 }
 
+impl Hasher for Sha256 {
+    fn write(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        // Leave the running digest intact for subsequent writes or full finalization.
+        let digest = self.clone().finalize();
+        u64::from_be_bytes(digest[..8].try_into().unwrap())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +311,9 @@ mod tests {
         );
 
         let mut h = Sha256::new();
-        h.update(b"abc");
+        h.write(b"a");
+        assert_eq!(h.finish(), 0xca978112ca1bbdca);
+        h.write(b"bc");
         assert_eq!(
             hex(&h.finalize()),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

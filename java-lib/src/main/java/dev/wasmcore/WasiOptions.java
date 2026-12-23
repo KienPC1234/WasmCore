@@ -30,9 +30,9 @@ import java.util.function.Consumer;
  *
  * <p>Filesystem and network imports are always denied ({@code EBADF} / {@code ENOSYS}).
  * {@code proc_exit(code)} never terminates the JVM; it throws {@link WasmExitException}.
- * Stdout and stderr are discarded unless {@link #withCaptureOutput(boolean)
- * withCaptureOutput(true)} is enabled, and captured output is capped at
- * {@link #maxOutputBytes()} to prevent unbounded memory growth.
+ * Stdout and stderr can be captured with {@link #withCaptureOutput(boolean)
+ * withCaptureOutput(true)} or streamed through callbacks. Both use the per-stream
+ * limit set by {@link #withMaxOutputBytes(int)}.
  */
 public final class WasiOptions {
 
@@ -103,7 +103,11 @@ public final class WasiOptions {
         return captureOutput;
     }
 
-    /** Returns the maximum number of bytes retained for each of stdout and stderr. */
+    /**
+     * Returns the byte limit for capture and callback delivery on each stream between
+     * drains. {@link WasmModule#drainStdout()} and {@link WasmModule#drainStderr()}
+     * each reset their stream's limits, even when capture is disabled.
+     */
     public int maxOutputBytes() {
         return maxOutputBytes;
     }
@@ -216,7 +220,7 @@ public final class WasiOptions {
     }
 
     /**
-     * Sets the maximum number of bytes retained/streamed for each of stdout and stderr.
+     * Sets the {@linkplain #maxOutputBytes() byte limit between drains} for each stream.
      * Excess bytes are silently discarded while still succeeding for the guest.
      *
      * @throws IllegalArgumentException if {@code maxOutputBytes} is negative
@@ -241,8 +245,8 @@ public final class WasiOptions {
 
     /**
      * Registers a streaming callback invoked when the guest writes to stdout ({@code fd 1}).
-     * Total bytes forwarded are capped at {@link #maxOutputBytes()}. Exceptions thrown by
-     * the callback are caught and logged without crashing the JVM.
+     * Bytes forwarded between stdout drains are capped at {@link #maxOutputBytes()}.
+     * Exceptions thrown by the callback are caught and logged without crashing the JVM.
      */
     public WasiOptions onStdout(Consumer<String> callback) {
         Objects.requireNonNull(callback, "callback");
@@ -251,8 +255,8 @@ public final class WasiOptions {
 
     /**
      * Registers a streaming callback invoked when the guest writes to stderr ({@code fd 2}).
-     * Total bytes forwarded are capped at {@link #maxOutputBytes()}. Exceptions thrown by
-     * the callback are caught and logged without crashing the JVM.
+     * Bytes forwarded between stderr drains are capped at {@link #maxOutputBytes()}.
+     * Exceptions thrown by the callback are caught and logged without crashing the JVM.
      */
     public WasiOptions onStderr(Consumer<String> callback) {
         Objects.requireNonNull(callback, "callback");

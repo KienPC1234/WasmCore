@@ -6,6 +6,12 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - "assets/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,35 +22,125 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 0. Rust-only unit tests for the native runtime (no JVM required).
+  # 0. Fast path filter: run the full 5-target native matrix on tags, manual
+  #    dispatch, or when native/build/workflow files change.
+  # ---------------------------------------------------------------------------
+  detect-changes:
+    name: Detect scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full_matrix: ${{ steps.scope.outputs.full_matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Determine build scope
+        id: scope
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" || "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "full_matrix=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="$PUSH_BEFORE"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            BASE=HEAD^1
+          fi
+          if [[ -z "$BASE" ]] || ! CHANGED="$(git diff --name-only "$BASE" HEAD --)"; then
+            echo "full_matrix=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"
+          echo "$CHANGED"
+          if grep -Eq '^(rust-runtime/|gradle/|gradlew|java-lib/build\.gradle\.kts|build\.gradle\.kts|settings\.gradle\.kts|gradle\.properties|\.github/workflows/build\.yml)' <<< "$CHANGED"; then
+            echo "full_matrix=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_matrix=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # 1. Rust unit tests (fast, no JVM required).
   # ---------------------------------------------------------------------------
   rust-tests:
     name: Rust unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2.9.3
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust-runtime -> target"
-          key: rust-tests
+          key: rust-tests-linux-x86_64
           cache-on-failure: false
 
       - name: Run Rust unit tests
         run: cargo test --locked --manifest-path rust-runtime/Cargo.toml
 
   # ---------------------------------------------------------------------------
-  # 1. Build the native runtime (mc_wasm_runtime) for every supported platform.
-  #    Each job uploads an artifact named `native-<platform>` containing one library.
+  # 2. Fast PR/Java-only check when native runtime files did not change.
+  # ---------------------------------------------------------------------------
+  java-fast-check:
+    name: Java & host native check
+    needs: detect-changes
+    if: needs.detect-changes.outputs.full_matrix != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install lld
+        run: sudo apt-get update && sudo apt-get install -y lld clang
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip1
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-runtime -> target"
+          key: fast-check-linux-x86_64
+          cache-on-failure: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build host native, test, verifyJar, and javadoc
+        env:
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=lld"
+        run: |
+          chmod +x gradlew
+          ./gradlew test verifyJar :java-lib:javadoc -PfastNativeBuild=true --console=plain
+
+  # ---------------------------------------------------------------------------
+  # 3a. Native builds for Linux (x86_64, aarch64) and Windows (x86_64).
   # ---------------------------------------------------------------------------
   build-natives:
     name: Build native (${{ matrix.platform }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.full_matrix == 'true'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -53,65 +149,66 @@ jobs:
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             lib: mc_wasm_runtime.dll
-            run_tests: true
+            is_linux: false
           - platform: linux-x86_64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             lib: libmc_wasm_runtime.so
-            run_tests: true
+            is_linux: true
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             lib: libmc_wasm_runtime.so
-            run_tests: true
-          - platform: macos-aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            lib: libmc_wasm_runtime.dylib
-            run_tests: true
-          - platform: macos-x86_64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            lib: libmc_wasm_runtime.dylib
-            run_tests: false
+            is_linux: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@v4
+
+      - name: Install lld on Linux
+        if: matrix.is_linux
+        run: sudo apt-get update && sudo apt-get install -y lld clang
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},wasm32-unknown-unknown,wasm32-wasip1
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2.9.3
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust-runtime -> target"
+          key: release-${{ matrix.platform }}-${{ matrix.target }}
           cache-on-failure: false
 
-      - name: Build release native runtime
+      - name: Build release native runtime (Linux + lld)
+        if: matrix.is_linux
+        working-directory: rust-runtime
+        env:
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=lld"
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build release native runtime (Windows)
+        if: "!matrix.is_linux"
         working-directory: rust-runtime
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Run Rust unit tests (Linux x86_64)
-        if: matrix.platform == 'linux-x86_64'
-        working-directory: rust-runtime
-        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Verify Linux ELF architecture and linked libraries
+        if: matrix.is_linux
+        run: |
+          BIN="rust-runtime/target/${{ matrix.target }}/release/${{ matrix.lib }}"
+          readelf -h "$BIN" | grep -E 'Class:|Machine:'
+          ldd "$BIN"
 
       - name: Set up JDK 21 (smoke tests)
-        if: matrix.run_tests
-        uses: actions/setup-java@v6.3.0
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
 
-      - name: Install wasm32 targets (smoke tests)
-        if: matrix.run_tests
-        run: rustup target add wasm32-unknown-unknown wasm32-wasip1
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Stage native binary for host smoke tests
-        if: matrix.run_tests
         shell: bash
         run: |
           mkdir -p "java-lib/src/main/resources/natives/${{ matrix.platform }}"
@@ -119,171 +216,198 @@ jobs:
              "java-lib/src/main/resources/natives/${{ matrix.platform }}/${{ matrix.lib }}"
 
       - name: Run JUnit smoke tests on ${{ matrix.platform }}
-        if: matrix.run_tests
         shell: bash
         run: |
           chmod +x gradlew
           ./gradlew :java-lib:test -PskipCargoBuild=true --console=plain
 
       - name: Upload native artifact
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}
           path: rust-runtime/target/${{ matrix.target }}/release/${{ matrix.lib }}
+          retention-days: 5
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 2. Assemble the universal JAR (all 5 native runtimes + multi-loader metadata),
-  #    verify its contents, run the JUnit suite on Linux x86_64, upload the JAR.
+  # 3b. Single-runner dual-arch macOS build (aarch64 + x86_64 on one runner to
+  #     eliminate macOS runner queue contention).
   # ---------------------------------------------------------------------------
-  package-jar:
-    name: Package universal JAR
-    needs: build-natives
-    runs-on: ubuntu-latest
+  build-macos:
+    name: Build native (macos-aarch64 + macos-x86_64)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.full_matrix == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@v4
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v6.3.0
+      - name: Install Rust toolchain (both macOS targets + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,wasm32-unknown-unknown,wasm32-wasip1
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-runtime -> target"
+          key: release-macos-dual-arch
+          cache-on-failure: false
+
+      - name: Build release native runtime (aarch64-apple-darwin)
+        working-directory: rust-runtime
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Build release native runtime (x86_64-apple-darwin)
+        working-directory: rust-runtime
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Verify macOS dylib architectures and system-only linkages
+        run: |
+          set -euo pipefail
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x86_64"; do
+            TARGET="${pair%%:*}"
+            ARCH="${pair##*:}"
+            LIB="rust-runtime/target/${TARGET}/release/libmc_wasm_runtime.dylib"
+            lipo -info "$LIB"
+            lipo -info "$LIB" | grep -q "$ARCH"
+            file "$LIB"
+            LINKS="$(otool -L "$LIB")"
+            echo "$LINKS"
+            if grep -Eq '(/opt/homebrew|/usr/local/Cellar|/usr/local/opt)' <<< "$LINKS"; then
+              echo "::error::Unexpected Homebrew dependency linked into $LIB"
+              exit 1
+            fi
+          done
+
+      - name: Set up JDK 21 (host-arch smoke tests)
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
 
-      - name: Install Rust toolchain (example-wasm fixtures for tests)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Install wasm32 targets
-        run: rustup target add wasm32-unknown-unknown wasm32-wasip1
+      - name: Stage macos-aarch64 native binary and run JUnit smoke tests
+        run: |
+          mkdir -p "java-lib/src/main/resources/natives/macos-aarch64"
+          cp "rust-runtime/target/aarch64-apple-darwin/release/libmc_wasm_runtime.dylib" \
+             "java-lib/src/main/resources/natives/macos-aarch64/libmc_wasm_runtime.dylib"
+          chmod +x gradlew
+          ./gradlew :java-lib:test -PskipCargoBuild=true --console=plain
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x gradlew
-
-      # Download each native artifact directly into java-lib/src/main/resources/natives/<platform>/
-      - name: Download native-windows-x86_64
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: native-windows-x86_64
-          path: java-lib/src/main/resources/natives/windows-x86_64
-
-      - name: Download native-linux-x86_64
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: native-linux-x86_64
-          path: java-lib/src/main/resources/natives/linux-x86_64
-
-      - name: Download native-linux-aarch64
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: native-linux-aarch64
-          path: java-lib/src/main/resources/natives/linux-aarch64
-
-      - name: Download native-macos-x86_64
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: native-macos-x86_64
-          path: java-lib/src/main/resources/natives/macos-x86_64
-
-      - name: Download native-macos-aarch64
-        uses: actions/download-artifact@v8.0.2
+      - name: Upload native-macos-aarch64
+        uses: actions/upload-artifact@v4
         with:
           name: native-macos-aarch64
-          path: java-lib/src/main/resources/natives/macos-aarch64
+          path: rust-runtime/target/aarch64-apple-darwin/release/libmc_wasm_runtime.dylib
+          retention-days: 5
+          if-no-files-found: error
 
-      - name: Show staged native libraries
-        run: ls -lR java-lib/src/main/resources/natives
+      - name: Upload native-macos-x86_64
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-x86_64
+          path: rust-runtime/target/x86_64-apple-darwin/release/libmc_wasm_runtime.dylib
+          retention-days: 5
+          if-no-files-found: error
 
-      - name: Build universal JAR (CI packaging mode)
-        run: ./gradlew jar -PskipCargoBuild=true --console=plain
+  # ---------------------------------------------------------------------------
+  # 4. Assemble universal JAR (all 5 natives + multi-loader metadata + checksum),
+  #    verify contents, run tests + javadoc without recompiling Rust.
+  # ---------------------------------------------------------------------------
+  package-jar:
+    name: Package universal JAR
+    needs: [build-natives, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Verify universal JAR contents
-        shell: bash
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Rust toolchain (wasm32 test fixtures only)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip1
+
+      - name: Download all 5 native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: staged-natives
+
+      - name: Stage and verify all 5 native binaries
         run: |
           set -euo pipefail
+          declare -A LIBS=(
+            ["windows-x86_64"]="mc_wasm_runtime.dll"
+            ["linux-x86_64"]="libmc_wasm_runtime.so"
+            ["linux-aarch64"]="libmc_wasm_runtime.so"
+            ["macos-x86_64"]="libmc_wasm_runtime.dylib"
+            ["macos-aarch64"]="libmc_wasm_runtime.dylib"
+          )
+          for plat in "${!LIBS[@]}"; do
+            lib="${LIBS[$plat]}"
+            src="staged-natives/native-${plat}/${lib}"
+            dst_dir="java-lib/src/main/resources/natives/${plat}"
+            test -s "$src" || { echo "::error::Missing or empty native binary: $src"; exit 1; }
+            mkdir -p "$dst_dir"
+            cp "$src" "${dst_dir}/${lib}"
+            file "${dst_dir}/${lib}"
+          done
 
+      - name: Build universal JAR, verifyJar, javadoc, and test
+        run: |
+          chmod +x gradlew
+          ./gradlew jar verifyJar :java-lib:javadoc test -PskipCargoBuild=true -PrequireAllNatives=true --console=plain
+
+      - name: Generate SHA-256 checksum
+        run: |
+          set -euo pipefail
           JAR="$(find java-lib/build/libs -maxdepth 1 -name 'wasmcore-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -print -quit)"
-          if [ -z "$JAR" ]; then
-            echo "::error::No universal JAR was produced in java-lib/build/libs"
-            exit 1
-          fi
-          echo "Inspecting $JAR"
-          ENTRIES="$(jar tf "$JAR")"
-          echo "$ENTRIES"
+          test -n "$JAR"
+          (cd "$(dirname "$JAR")" && sha256sum "$(basename "$JAR")" > "$(basename "$JAR").sha256")
+          cat "${JAR}.sha256"
 
-          # 1. All five native libraries must exist at the standardized paths.
-          for f in \
-            natives/windows-x86_64/mc_wasm_runtime.dll \
-            natives/linux-x86_64/libmc_wasm_runtime.so \
-            natives/linux-aarch64/libmc_wasm_runtime.so \
-            natives/macos-x86_64/libmc_wasm_runtime.dylib \
-            natives/macos-aarch64/libmc_wasm_runtime.dylib; do
-            if ! grep -Fxq "$f" <<< "$ENTRIES"; then
-              echo "::error::Missing native library in JAR: $f"
-              exit 1
-            fi
-          done
-
-          # 2. Multi-loader metadata, the manifest and the mod icons (Fabric/Quilt icon +
-          #    Forge/NeoForge logoFile) must be present.
-          for f in \
-            fabric.mod.json \
-            META-INF/neoforge.mods.toml \
-            META-INF/mods.toml \
-            META-INF/MANIFEST.MF \
-            assets/wasmcore/icon.png \
-            wasmcore.png; do
-            if ! grep -Fxq "$f" <<< "$ENTRIES"; then
-              echo "::error::Missing metadata or icon entry in JAR: $f"
-              exit 1
-            fi
-          done
-
-          # 3. No unexpanded ${version} placeholders in the metadata files.
-          METADATA="$(unzip -p "$JAR" fabric.mod.json META-INF/neoforge.mods.toml META-INF/mods.toml)"
-          if grep -F '${version}' <<< "$METADATA"; then
-            echo "::error::Unexpanded version placeholder found in JAR metadata"
-            exit 1
-          fi
-
-          # 4. Manifest must declare the JPMS module name for Forge/NeoForge.
-          #    Read into a variable first to avoid SIGPIPE with grep -q under pipefail.
-          MANIFEST="$(unzip -p "$JAR" META-INF/MANIFEST.MF | tr -d '\r')"
-          if ! grep -Fxq 'Automatic-Module-Name: dev.wasmcore' <<< "$MANIFEST"; then
-            echo "::error::MANIFEST.MF is missing 'Automatic-Module-Name: dev.wasmcore'"
-            exit 1
-          fi
-
-          # 5. Gradle's own verifier: JSON parsing, real TOML parsing, manifest attributes,
-          #    icon PNG validation and all five natives.
-          ./gradlew verifyJar -PskipCargoBuild=true -PrequireAllNatives=true --console=plain
-
-      - name: Run JUnit tests with the packaged Linux x86_64 native
-        run: ./gradlew test -PskipCargoBuild=true --console=plain
-
-      - name: Upload universal JAR
-        uses: actions/upload-artifact@v7.0.2
+      - name: Upload universal JAR and checksum
+        uses: actions/upload-artifact@v4
         with:
           name: wasmcore-jar
           path: |
             java-lib/build/libs/wasmcore-*.jar
+            java-lib/build/libs/wasmcore-*.jar.sha256
             !java-lib/build/libs/wasmcore-*-sources.jar
             !java-lib/build/libs/wasmcore-*-javadoc.jar
+          retention-days: 14
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 3. Publish a GitHub Release with the universal JAR when a v* tag is pushed.
+  # 5. Publish GitHub Release on v* tags.
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: package-jar
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download universal JAR
-        uses: actions/download-artifact@v8.0.2
+      - name: Download universal JAR and checksum
+        uses: actions/download-artifact@v4
         with:
           name: wasmcore-jar
           path: dist
@@ -296,12 +420,11 @@ jobs:
           set -euo pipefail
           ls -l dist
           EXPECTED_JAR="dist/wasmcore-${TAG#v}.jar"
-          if [ ! -f "$EXPECTED_JAR" ]; then
-            echo "::error::Expected $EXPECTED_JAR for tag $TAG (check Gradle project.version)"
-            exit 1
-          fi
+          EXPECTED_SHA="${EXPECTED_JAR}.sha256"
+          test -f "$EXPECTED_JAR" || { echo "::error::Expected $EXPECTED_JAR"; exit 1; }
+          test -f "$EXPECTED_SHA" || { echo "::error::Expected $EXPECTED_SHA"; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$EXPECTED_JAR" --clobber
+            gh release upload "$TAG" "$EXPECTED_JAR" "$EXPECTED_SHA" --clobber
           else
-            gh release create "$TAG" "$EXPECTED_JAR" --verify-tag --generate-notes --title "WasmCore $TAG"
+            gh release create "$TAG" "$EXPECTED_JAR" "$EXPECTED_SHA" --verify-tag --generate-notes --title "WasmCore $TAG"
           fi

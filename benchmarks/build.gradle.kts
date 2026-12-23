@@ -228,3 +228,138 @@ tasks.register<JavaExec>("jmhPathfindQuick") {
         println()
     }
 }
+
+val fullJvmFlags = listOf("-Xms2g", "-Xmx2g", "-XX:+UseG1GC")
+
+fun registerFullJmhTask(
+    name: String,
+    desc: String,
+    benchmarkClass: String,
+    mode: String,
+    timeUnit: String,
+    warmupTime: String,
+    measurementTime: String,
+    threads: Int,
+    outputFileName: String,
+) = tasks.register<JavaExec>(name) {
+    group = "benchmark"
+    description = desc
+    dependsOn(tasks.named("classes"), buildTerrainWasm, buildPathfindWasm)
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("org.openjdk.jmh.Main")
+    jvmArgs(
+        fullJvmFlags + listOf(
+            "-Dwasmcore.bench.terrain.wasm=${terrainWasmBinary.asFile.absolutePath}",
+            "-Dwasmcore.bench.pathfind.wasm=${pathfindWasmBinary.asFile.absolutePath}",
+        )
+    )
+    val jsonOutputFile = resultsDir.file(outputFileName).asFile
+    args = listOf(
+        benchmarkClass,
+        "-f", "3",
+        "-wi", "5", "-w", warmupTime,
+        "-i", "8", "-r", measurementTime,
+        "-t", threads.toString(),
+        "-bm", mode,
+        "-tu", timeUnit,
+        "-prof", "gc",
+        "-rf", "json",
+        "-rff", jsonOutputFile.absolutePath,
+    )
+    doFirst {
+        resultsDir.asFile.mkdirs()
+    }
+}
+
+val jmhTerrainFull = registerFullJmhTask(
+    name = "jmhTerrainFull",
+    desc = "Publication-grade Terrain 3D JMH run (3 forks, 5x2s warmup, 8x2s measurement).",
+    benchmarkClass = "dev.wasmcore.bench.TerrainBenchmark",
+    mode = "avgt",
+    timeUnit = "ms",
+    warmupTime = "2s",
+    measurementTime = "2s",
+    threads = 1,
+    outputFileName = "jmh-terrain-full.json",
+)
+
+val jmhPathfindFull = registerFullJmhTask(
+    name = "jmhPathfindFull",
+    desc = "Publication-grade A* 3D Pathfinding JMH run (3 forks, 5x2s warmup, 8x2s measurement).",
+    benchmarkClass = "dev.wasmcore.bench.PathfindingBenchmark",
+    mode = "avgt",
+    timeUnit = "ms",
+    warmupTime = "2s",
+    measurementTime = "2s",
+    threads = 1,
+    outputFileName = "jmh-pathfind-full.json",
+)
+
+val jmhOverheadFull = registerFullJmhTask(
+    name = "jmhOverheadFull",
+    desc = "Publication-grade Call & Buffer Overhead microbenchmark (3 forks, 5x1s warmup, 8x1s measurement).",
+    benchmarkClass = "dev.wasmcore.bench.OverheadBenchmark",
+    mode = "avgt",
+    timeUnit = "us",
+    warmupTime = "1s",
+    measurementTime = "1s",
+    threads = 1,
+    outputFileName = "jmh-overhead-full.json",
+)
+
+val maxPoolThreads = Runtime.getRuntime().availableProcessors().coerceAtMost(4).coerceAtLeast(1)
+
+val jmhPoolFullT1 = registerFullJmhTask(
+    name = "jmhPoolFullT1",
+    desc = "Publication-grade WasmModulePool scaling benchmark (1 thread).",
+    benchmarkClass = "dev.wasmcore.bench.PoolScalingBenchmark",
+    mode = "thrpt",
+    timeUnit = "s",
+    warmupTime = "2s",
+    measurementTime = "2s",
+    threads = 1,
+    outputFileName = "jmh-pool-t1-full.json",
+)
+
+val jmhPoolFullT2 = registerFullJmhTask(
+    name = "jmhPoolFullT2",
+    desc = "Publication-grade WasmModulePool scaling benchmark (2 threads).",
+    benchmarkClass = "dev.wasmcore.bench.PoolScalingBenchmark",
+    mode = "thrpt",
+    timeUnit = "s",
+    warmupTime = "2s",
+    measurementTime = "2s",
+    threads = 2.coerceAtMost(maxPoolThreads),
+    outputFileName = "jmh-pool-t2-full.json",
+)
+
+val jmhPoolFullT4 = registerFullJmhTask(
+    name = "jmhPoolFullT4",
+    desc = "Publication-grade WasmModulePool scaling benchmark (min(4, cores) threads).",
+    benchmarkClass = "dev.wasmcore.bench.PoolScalingBenchmark",
+    mode = "thrpt",
+    timeUnit = "s",
+    warmupTime = "2s",
+    measurementTime = "2s",
+    threads = maxPoolThreads,
+    outputFileName = "jmh-pool-t4-full.json",
+)
+
+jmhPoolFullT2.configure { mustRunAfter(jmhPoolFullT1) }
+jmhPoolFullT4.configure { mustRunAfter(jmhPoolFullT2) }
+
+val jmhPoolFull = tasks.register("jmhPoolFull") {
+    group = "benchmark"
+    description = "Runs WasmModulePool scaling benchmarks sequentially for 1, 2, and min(4, cores) threads."
+    dependsOn(jmhPoolFullT1, jmhPoolFullT2, jmhPoolFullT4)
+}
+
+jmhPathfindFull.configure { mustRunAfter(jmhOverheadFull) }
+jmhTerrainFull.configure { mustRunAfter(jmhPathfindFull) }
+jmhPoolFullT1.configure { mustRunAfter(jmhTerrainFull) }
+
+tasks.register("jmhAllFull") {
+    group = "benchmark"
+    description = "Runs all publication-grade JMH benchmark suites sequentially."
+    dependsOn(jmhOverheadFull, jmhPathfindFull, jmhTerrainFull, jmhPoolFull)
+}

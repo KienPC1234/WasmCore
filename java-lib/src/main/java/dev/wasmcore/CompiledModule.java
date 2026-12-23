@@ -8,8 +8,9 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A compiled WebAssembly module that can instantiate any number of independent
- * {@link WasmModule}s. The fuel-metered artifact is compiled up front. The first
- * instance with unlimited fuel compiles the matching artifact, which is then reused.
+ * {@link WasmModule}s. Compilation builds the artifact for the selected fuel and
+ * debug modes. The first instance requesting a different mode builds that variant,
+ * which subsequent instances with matching modes reuse.
  *
  * <p>Compiled modules are created with {@link WasmCore#compileModule(java.nio.file.Path)}
  * or {@link WasmCore#compileModule(byte[])}:

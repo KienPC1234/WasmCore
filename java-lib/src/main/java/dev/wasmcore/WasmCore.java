@@ -203,13 +203,13 @@ public final class WasmCore {
     }
 
     /**
-     * Compiles a WebAssembly module file once. Only
-     * {@link WasmModuleOptions#maxModuleBytes()} is taken from {@code options} for the
-     * compile step; limits and host bindings are supplied when instantiating through
+     * Compiles a WebAssembly module file using the selected fuel mode and debug setting.
+     * The compile step also uses the input size limit and optional cache directory.
+     * Instance limits and host bindings are supplied when instantiating through
      * {@link CompiledModule#newInstance(WasmModuleOptions)}.
      *
      * @param wasmPath path to a {@code .wasm} file (or WAT text)
-     * @param options  options whose {@code maxModuleBytes} bounds the accepted input size
+     * @param options  options for compilation
      * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
      * @throws WasmLoadException             if the file cannot be read, is too large or is not
      *                                       valid WebAssembly
@@ -241,11 +241,11 @@ public final class WasmCore {
     }
 
     /**
-     * Compiles WebAssembly bytes once. Only {@link WasmModuleOptions#maxModuleBytes()} is
-     * taken from {@code options} for the compile step.
+     * Compiles WebAssembly bytes using the selected fuel mode, debug setting,
+     * input size limit and optional cache directory.
      *
      * @param wasmBytes the WebAssembly binary (or WAT text)
-     * @param options   options whose {@code maxModuleBytes} bounds the accepted input size
+     * @param options   options for compilation
      * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
      * @throws WasmLoadException             if the bytes are too large or not valid WebAssembly
      * @throws WasmExecutionException        if the native runtime fails in another way
@@ -261,11 +261,12 @@ public final class WasmCore {
 
     private static CompiledModule compileModuleInternal(byte[] wasmBytes, WasmModuleOptions options) {
         NativeLoader.ensureLoaded();
-        long compiledHandle = NativeBindings.compile(
+        long compiledHandle = NativeBindings.compileWithFuel(
                 wasmBytes,
                 options.maxModuleBytes(),
                 options.cacheDirectory().map(Path::toString).orElse(null),
-                options.debugInfo());
+                options.debugInfo(),
+                options.fuelLimit());
         return new CompiledModule(compiledHandle);
     }
 
@@ -323,13 +324,12 @@ public final class WasmCore {
     }
 
     /**
-     * Compiles a WebAssembly module bundled on the classpath once. Only
-     * {@link WasmModuleOptions#maxModuleBytes()} and
-     * {@link WasmModuleOptions#cacheDirectory()} are used for the compile step.
+     * Compiles a WebAssembly module bundled on the classpath using the selected fuel
+     * mode, debug setting, input size limit and optional cache directory.
      *
      * @param loader       class loader owning the resource
      * @param resourcePath resource path (with or without a leading {@code '/'})
-     * @param options      options controlling size limit and optional AOT cache directory
+     * @param options      options for compilation
      * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
      * @throws WasmLoadException    if the resource is missing, unreadable, oversized, or invalid
      * @throws NullPointerException if any argument is {@code null}

@@ -119,6 +119,10 @@ public final class NativeBindings {
      */
     public static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir, boolean debugInfo);
 
+    /** Compiles the engine variant for the supplied fuel mode (zero for unlimited fuel). */
+    public static native long compileWithFuel(
+            byte[] wasmBytes, long maxModuleBytes, String cacheDir, boolean debugInfo, long fuelLimit);
+
     /**
      * Instantiates a fresh, independent module from a compiled-module handle.
      *

@@ -2,6 +2,7 @@ package dev.wasmcore;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -128,6 +129,27 @@ class WasmCompiledAndMemoryTest {
 
         assertThrows(WasmLoadException.class, () -> WasmCore.compileModule(utf8("not wasm")));
         assertThrows(WasmLoadException.class, () -> WasmCore.compileModule(Path.of("does-not-exist.wasm")));
+    }
+
+    @Test
+    void compileWithUnlimitedFuelBuildsOnlyTheRequestedVariant(@TempDir Path cache) throws Exception {
+        WasmModuleOptions options = WasmModuleOptions.trustedCompute().withCacheDirectory(cache);
+        assertThrows(WasmLoadException.class, () -> WasmCore.compileModule(utf8("not wasm"), options));
+        try (CompiledModule compiled = WasmCore.compileModule(utf8(ADD_ONLY_WAT), options);
+             WasmModule unlimited = compiled.newInstance(options)) {
+            assertEquals(42, unlimited.callInt("add", 20, 22));
+            try (var entries = Files.list(cache)) {
+                assertEquals(1, entries.count());
+            }
+
+            try (WasmModule metered = compiled.newInstance()) {
+                assertEquals(42, metered.callInt("add", 20, 22));
+                assertTrue(metered.lastConsumedFuel() > 0);
+            }
+            try (var entries = Files.list(cache)) {
+                assertEquals(2, entries.count());
+            }
+        }
     }
 
     @Test

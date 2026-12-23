@@ -27,9 +27,10 @@ import java.util.Optional;
  *
  * <p>{@link WasmModule#hotReload()} re-applies the same options when it instantiates the
  * replacement binary. When the options are passed to
- * {@link WasmCore#compileModule(java.nio.file.Path, WasmModuleOptions)}, only
- * {@link #maxModuleBytes()} is used for the compile step; all other settings take effect
- * when {@link CompiledModule#newInstance(WasmModuleOptions)} is called.
+ * {@link WasmCore#compileModule(java.nio.file.Path, WasmModuleOptions)}, the compile step
+ * uses the fuel mode (metered or unlimited), debug setting, input size limit and cache
+ * directory. {@link CompiledModule#newInstance(WasmModuleOptions)} sets the instance's
+ * limits and host bindings.
  */
 public final class WasmModuleOptions {
 
@@ -223,6 +224,8 @@ public final class WasmModuleOptions {
      * {@code cacheDirectory}. Cache entries are keyed by SHA-256 of the raw module
      * bytes, Wasmtime version, OS/arch and engine flags. Corrupted entries fall back
      * silently to normal compilation and are overwritten atomically.
+     * Use a trusted directory that only trusted processes can write to, because the
+     * runtime loads cached native code from this directory.
      *
      * @throws NullPointerException if {@code cacheDirectory} is {@code null}
      */

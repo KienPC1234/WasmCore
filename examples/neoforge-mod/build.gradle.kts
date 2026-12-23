@@ -4,6 +4,7 @@ plugins {
 
 version = property("mod_version") as String
 group = property("maven_group") as String
+val modId = property("mod_id") as String
 
 base {
     archivesName.set(property("archives_base_name") as String)
@@ -16,6 +17,18 @@ repositories {
 
 neoForge {
     version = property("neo_version") as String
+
+    runs {
+        register("client") {
+            client()
+        }
+    }
+
+    mods {
+        register(modId) {
+            sourceSet(sourceSets.main.get())
+        }
+    }
 }
 
 dependencies {
@@ -33,7 +46,7 @@ java {
 
 tasks.processResources {
     val props = mapOf(
-        "mod_id" to project.property("mod_id"),
+        "mod_id" to modId,
         "version" to project.version,
     )
     inputs.properties(props)

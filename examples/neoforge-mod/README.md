@@ -15,9 +15,12 @@ Standalone NeoForge mod demonstrating:
    ./gradlew :java-lib:publishToMavenLocal
    ```
 
-2. Build or launch the NeoForge example mod:
+2. Launch the Minecraft 1.21.4 dev client from the same directory with JDK 21:
 
    ```bash
-   cd examples/neoforge-mod
-   ../../gradlew build
+   ./gradlew -p examples/neoforge-mod runClient
    ```
+
+   In Windows PowerShell, run `.\gradlew.bat -p examples/neoforge-mod runClient`.
+
+3. Open a single-player test world and run `/wasmvisit 10 20 12` in chat. The expected result is `wasm visit checksum = 42`. Use `/wasmreload` to reload the guest.

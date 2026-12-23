@@ -72,12 +72,14 @@ try (WasmModule mod = WasmCore.loadResource(
 ### 3. Scale across worker threads with `WasmModulePool`
 
 ```java
+WasmModuleOptions options = WasmModuleOptions.trustedCompute();
 try (CompiledModule compiled = WasmCore.compileResource(
         MyMod.class.getClassLoader(),
-        "assets/mymod/wasm/terrain.wasm");
+        "assets/mymod/wasm/terrain.wasm",
+        options);
      WasmModulePool pool = WasmModulePool.create(
              compiled,
-             WasmModuleOptions.trustedCompute(),
+             options,
              4)) {
 
     int height = pool.withModule(mod -> mod.callInt("sample_height", x, z));
@@ -153,7 +155,7 @@ Only types in `dev.wasmcore` are public. `dev.wasmcore.internal.*` is internal a
 | --- | --- |
 | `WasmCore.loadModule(Path \| byte[])` | Load and instantiate a module (optional `WasmModuleOptions`). |
 | `WasmCore.loadResource(ClassLoader, String)` | Load and instantiate a `.wasm` bundled on the classpath (optional `WasmModuleOptions`). Throws `WasmLoadException` if missing. |
-| `WasmCore.compileModule(Path \| byte[])` | Compile once into a reusable `CompiledModule` (optional `WasmModuleOptions` for `maxModuleBytes` / `cacheDirectory`). |
+| `WasmCore.compileModule(Path \| byte[])` | Compile into a reusable `CompiledModule`. Optional `WasmModuleOptions` select the fuel and debug modes, input size limit and cache directory. |
 | `WasmCore.compileResource(ClassLoader, String)` | Compile a classpath `.wasm` resource once into a `CompiledModule`. |
 | `WasmCore.runtimeInfo()` | Return immutable `WasmRuntimeInfo` (version, normalized OS/arch, Wasmtime version, extracted native library path). |
 | `CompiledModule.newInstance([WasmModuleOptions])` | Instantiate independent modules with separate memory, globals, limits, and WASI output buffers. |

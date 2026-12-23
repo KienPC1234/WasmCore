@@ -32,14 +32,12 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
 ] }
 
 [profile.release]
-# Keep the bundled JAR small without giving up Wasmtime's runtime performance:
-# - strip = true: remove debug info and non-exported symbols (JNI exports stay in
-#   the dynamic symbol table so the JVM can still resolve them).
-# - codegen-units = 1: best inlining within each crate.
+# Thin LTO + default codegen-units (16) gives near-fat runtime performance while
+# utilizing all CI cores on large crates (cranelift-codegen, wasmtime) and keeping
+# peak linker memory low. Keep panic = "unwind" so catch_unwind at JNI stays sound.
 opt-level = 3
-strip = true
-lto = "fat"
-codegen-units = 1
+strip = "symbols"
+lto = "thin"
 panic = "unwind"
 
 # Fast development profile used by `./gradlew ... -PfastNativeBuild=true`: same

@@ -8,7 +8,7 @@
 //!
 //! * Two shared engines support fuel-metered and unlimited execution. Both enable epoch
 //!   interruption for wall-clock deadlines and cooperative cancellation.
-//! * Active modules live in a global `RwLock<HashMap<i64, Arc<InstanceSlot>>>`. The map
+//! * Active modules live in a global, 32-shard `ShardedMap<InstanceSlot>`. The shard
 //!   lock is only held to look a handle up; calls clone the `Arc` and then lock the
 //!   instance mutex, so a long-running call on one module never blocks `load`, `unload`
 //!   or calls on other modules.
@@ -415,6 +415,11 @@ struct HostMemoryGuard {
 impl HostMemoryGuard {
     fn enter(ptr: *mut u8, len: usize) -> Self {
         let previous = HOST_MEMORY.with(|cell| cell.replace(Some(HostMemoryView { ptr, len })));
+        HostMemoryGuard { previous }
+    }
+
+    fn clear() -> Self {
+        let previous = HOST_MEMORY.with(|cell| cell.replace(None));
         HostMemoryGuard { previous }
     }
 }
@@ -908,6 +913,7 @@ impl WasmInstance {
         .with_context(|| {
             format!("failed to resolve export `{func_name}` with signature (i32, i32) -> i32")
         })?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, (a, b)));
         self.record_consumed_fuel();
         match result {
@@ -924,6 +930,7 @@ impl WasmInstance {
                 .get_typed_func::<(), ()>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> ()"))?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, ()));
         self.record_consumed_fuel();
         match result {
@@ -940,6 +947,7 @@ impl WasmInstance {
                 .get_typed_func::<(), i32>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> i32"))?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, ()));
         self.record_consumed_fuel();
         match result {
@@ -956,6 +964,7 @@ impl WasmInstance {
                 .get_typed_func::<i32, i32>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature (i32) -> i32"))?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, a));
         self.record_consumed_fuel();
         match result {
@@ -972,6 +981,7 @@ impl WasmInstance {
                 .get_typed_func::<(), i64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> i64"))?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, ()));
         self.record_consumed_fuel();
         match result {
@@ -988,6 +998,7 @@ impl WasmInstance {
                 .get_typed_func::<i64, i64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature (i64) -> i64"))?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, a));
         self.record_consumed_fuel();
         match result {
@@ -1004,6 +1015,7 @@ impl WasmInstance {
                 .get_typed_func::<(), f64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> f64"))?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, ()));
         self.record_consumed_fuel();
         match result {
@@ -1020,6 +1032,7 @@ impl WasmInstance {
                 .get_typed_func::<f64, f64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature (f64) -> f64"))?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, a));
         self.record_consumed_fuel();
         match result {
@@ -1038,6 +1051,7 @@ impl WasmInstance {
         .with_context(|| {
             format!("failed to resolve export `{func_name}` with signature (i64, i64) -> i64")
         })?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, (a, b)));
         self.record_consumed_fuel();
         match result {
@@ -1056,6 +1070,7 @@ impl WasmInstance {
         .with_context(|| {
             format!("failed to resolve export `{func_name}` with signature (f64, f64) -> f64")
         })?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, (a, b)));
         self.record_consumed_fuel();
         match result {
@@ -1109,6 +1124,7 @@ impl WasmInstance {
             })?);
         }
 
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(func.call(&mut self.store, args, &mut results_buffer));
         self.record_consumed_fuel();
         match result {
@@ -1167,6 +1183,7 @@ impl WasmInstance {
         let length = i32::try_from(input_len)
             .context("input buffer is too large for a WebAssembly i32 length")?;
         let memory = self.memory()?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         self.prepare_call(true)?;
 
         let input_ptr = if length == 0 {
@@ -1188,9 +1205,18 @@ impl WasmInstance {
             })?;
             copy_input(destination)?;
 
-            // Keep the existing independent budget for the second phase and preserve
-            // any cancellation issued while the allocator or transfer was running.
+            // Arm the new deadline before checking the flag. An earlier cancellation
+            // may already have bumped the epoch. A later one will hit the new deadline.
             self.prepare_call(false)?;
+            if self.store.data().cancel_flag.load(Ordering::SeqCst) {
+                let name = match target {
+                    FunctionTarget::Name(name) => name,
+                    FunctionTarget::Id(id) => &self.resolved[id as u32 as usize].name,
+                };
+                return Err(anyhow::Error::new(CallCancelled {
+                    function: name.to_owned(),
+                }));
+            }
             ptr
         };
 
@@ -1262,6 +1288,7 @@ impl WasmInstance {
         let alloc = self.allocator.as_ref().context(
             "module does not export `wasmcore_alloc(i32) -> i32`, which is required for `allocate`",
         )?;
+        let _timed = TimedCallGuard::enter(self.timeout_ms > 0);
         let result = from_wasmtime(alloc.call(&mut self.store, size));
         self.record_consumed_fuel();
         match result {
@@ -1321,7 +1348,7 @@ impl WasmInstance {
             });
         }
 
-        // 4. Resource-limit failures (e.g. a trapping `memory.grow`) are plain errors.
+        // 5. Resource-limit failures (e.g. a trapping `memory.grow`) are plain errors.
         let rendered = format!("{error:#}");
         if looks_like_resource_limit(&rendered) {
             return anyhow::Error::new(GuestMemoryLimit {
@@ -1574,15 +1601,15 @@ fn build_linker(
                           params: &[Val],
                           results: &mut [Val]|
                           -> wasmtime::Result<()> {
-                        // Expose linear memory if the module exports `memory`; otherwise
-                        // WasmHostContext remains inactive (memory ops throw cleanly).
+                        // Install this caller's view or clear any enclosing caller's view.
                         let _guard = caller
                             .get_export("memory")
                             .and_then(|export| export.into_memory())
                             .map(|memory| {
                                 let data = memory.data_mut(&mut caller);
                                 HostMemoryGuard::enter(data.as_mut_ptr(), data.len())
-                            });
+                            })
+                            .unwrap_or_else(HostMemoryGuard::clear);
                         invoke_java_dynamic(
                             &context,
                             &callback,
@@ -1831,8 +1858,8 @@ fn compile_module(
 /// Creates a fresh store and instantiates `module` in it.
 ///
 /// The module's `start` function (if any) runs during instantiation and is covered by
-/// the initial fuel budget, memory limit and timeout. No lock is taken here, so
-/// compilation never blocks calls to other modules.
+/// the initial fuel budget, memory limit and timeout. This runs without holding
+/// any loaded instance's lock.
 fn instantiate_module(
     engine: &Engine,
     module: &Module,
@@ -1885,7 +1912,20 @@ fn instantiate_module(
     };
     store.set_epoch_deadline(1);
 
-    let linker = build_linker(engine, host_functions, wasi_config.is_some())?;
+    let custom_linker;
+    let linker = if wasi_config.is_some() && host_functions.is_empty() {
+        // WASI functions read configuration and callbacks from each store. Share only
+        // linkers without Java host functions, whose closures capture callback references.
+        static WASI_LINKERS: [[OnceLock<Result<Linker<StoreData>, String>>; 2]; 2] =
+            [const { [const { OnceLock::new() }; 2] }; 2];
+        WASI_LINKERS[usize::from(fuel_limit > 0)][usize::from(debug_info)]
+            .get_or_init(|| build_linker(engine, &[], true).map_err(|error| format!("{error:#}")))
+            .as_ref()
+            .map_err(|error| anyhow!("{error}"))?
+    } else {
+        custom_linker = build_linker(engine, host_functions, wasi_config.is_some())?;
+        &custom_linker
+    };
     let _timed = TimedCallGuard::enter(timeout_ms > 0);
     let instance = from_wasmtime(linker.instantiate(&mut store, module)).map_err(|error| {
         let mut message = format!("failed to instantiate WebAssembly module: {error:#}");
@@ -1942,7 +1982,6 @@ fn lookup_slot(handle: i64) -> Result<Arc<InstanceSlot>> {
 fn with_instance<T>(handle: i64, body: impl FnOnce(&mut WasmInstance) -> Result<T>) -> Result<T> {
     let slot = lookup_slot(handle)?;
     let mut instance = lock_instance(&slot.instance);
-    let _timed = TimedCallGuard::enter(instance.timeout_ms > 0);
     body(&mut instance)
 }
 
@@ -2084,7 +2123,7 @@ fn unload_impl(handle: i64) {
 fn cancel_impl(handle: i64) -> bool {
     match instances().get_cloned(handle) {
         Some(slot) => {
-            slot.cancel_flag.store(true, Ordering::Release);
+            slot.cancel_flag.store(true, Ordering::SeqCst);
             bump_engine_epoch(slot.metered, slot.debug_info);
             true
         }
@@ -2101,25 +2140,26 @@ fn compiled_modules() -> &'static ShardedMap<CompiledEntry> {
 }
 
 struct CompiledEntry {
-    default_debug: bool,
-    standard: Module,
+    initial: Module,
     // Alternate engine variants compiled lazily on demand: [metered][debug_info].
     variants: [[Mutex<Option<Module>>; 2]; 2],
     wasm_bytes: Box<[u8]>,
     cache_dir: Option<std::path::PathBuf>,
 }
 
-/// Compiles the standard artifact and stores it under a fresh handle.
+/// Compiles the requested artifact and stores it under a fresh handle.
 fn compile_impl(
     wasm_bytes: &[u8],
     max_module_bytes: usize,
     cache_dir: Option<&Path>,
+    fuel_limit: u64,
     debug_info: bool,
 ) -> Result<i64> {
-    let standard = compile_module(engine_for(1, debug_info)?, wasm_bytes, max_module_bytes, cache_dir)?;
+    let initial = compile_module(
+        engine_for(fuel_limit, debug_info)?, wasm_bytes, max_module_bytes, cache_dir,
+    )?;
     let compiled = CompiledEntry {
-        default_debug: debug_info,
-        standard,
+        initial,
         variants: [
             [Mutex::new(None), Mutex::new(None)],
             [Mutex::new(None), Mutex::new(None)],
@@ -2149,8 +2189,8 @@ fn instantiate_compiled_impl(
         })?;
     let metered = fuel_limit > 0;
     let engine = engine_for(fuel_limit, debug_info)?;
-    let module = if metered && debug_info == compiled.default_debug {
-        compiled.standard.clone()
+    let module = if Engine::same(engine, compiled.initial.engine()) {
+        compiled.initial.clone()
     } else {
         let mut slot = compiled.variants[usize::from(metered)][usize::from(debug_info)]
             .lock()
@@ -3037,6 +3077,26 @@ fn read_optional_cache_dir(env: &mut Env, cache_dir: &JString) -> Result<Option<
     Ok(Some(std::path::PathBuf::from(path_str)))
 }
 
+fn validate_wasi_strings(args: &[String], vars: &[(String, String)]) -> Result<()> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg.contains('\0') {
+            bail!("wasiArgs[{index}] must not contain NUL");
+        }
+    }
+    for (index, (key, value)) in vars.iter().enumerate() {
+        if key.is_empty() || key.contains('=') {
+            bail!("invalid WASI environment variable key: `{key}`");
+        }
+        if key.contains('\0') {
+            bail!("wasiEnvKeys[{index}] must not contain NUL");
+        }
+        if value.contains('\0') {
+            bail!("wasiEnvValues[{index}] must not contain NUL");
+        }
+    }
+    Ok(())
+}
+
 fn read_wasi_config(
     env: &mut Env,
     enabled: jboolean,
@@ -3084,12 +3144,10 @@ fn read_wasi_config(
         for index in 0..key_len {
             let key = read_string_element(env, env_keys, index, "wasiEnvKeys")?;
             let value = read_string_element(env, env_values, index, "wasiEnvValues")?;
-            if key.is_empty() || key.contains('=') {
-                bail!("invalid WASI environment variable key: `{key}`");
-            }
             parsed_env.push((key, value));
         }
     }
+    validate_wasi_strings(&parsed_args, &parsed_env)?;
 
     let stdout_cb = read_optional_global_ref(env, on_stdout, "wasiOnStdout")?;
     let stderr_cb = read_optional_global_ref(env, on_stderr, "wasiOnStderr")?;
@@ -3260,18 +3318,37 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
 /// `static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir, boolean debugInfo)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_compile<'local>(
+    env: EnvUnowned<'local>,
+    class: JClass<'local>,
+    wasm_bytes: JByteArray<'local>,
+    max_module_bytes: jlong,
+    cache_dir: JString<'local>,
+    debug_info: jboolean,
+) -> jlong {
+    Java_dev_wasmcore_internal_NativeBindings_compileWithFuel(
+        env, class, wasm_bytes, max_module_bytes, cache_dir, debug_info, 1,
+    )
+}
+
+/// Compiles the engine variant matching the supplied fuel mode.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_compileWithFuel<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     wasm_bytes: JByteArray<'local>,
     max_module_bytes: jlong,
     cache_dir: JString<'local>,
     debug_info: jboolean,
+    fuel_limit: jlong,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
         let bytes = read_bytes(env, &wasm_bytes)?;
         let max_module_bytes = parse_max_module_bytes(max_module_bytes)?;
         let cache_path = read_optional_cache_dir(env, &cache_dir)?;
-        compile_impl(&bytes, max_module_bytes, cache_path.as_deref(), debug_info != JNI_FALSE)
+        compile_impl(
+            &bytes, max_module_bytes, cache_path.as_deref(), parse_fuel_limit(fuel_limit),
+            debug_info != JNI_FALSE,
+        )
     })
 }
 
@@ -3457,6 +3534,7 @@ macro_rules! resolved_primitive_call {
                     bail!("incompatible resolved call signature for {:?}", entry.name);
                 };
                 let func = func.clone();
+                let _timed = TimedCallGuard::enter(instance.timeout_ms > 0);
                 instance.prepare_call(true)?;
                 let result = from_wasmtime(func.call(&mut instance.store, $args));
                 instance.record_consumed_fuel();
@@ -3865,22 +3943,44 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hostWriteMemory
     })
 }
 
-/// Extracts the Wasmtime crate version from `Cargo.toml` at compile time.
-fn wasmtime_version() -> &'static str {
-    let manifest = include_str!("../Cargo.toml");
-    let line = manifest
+/// Finds the exact Wasmtime entry in the runtime manifest's dependency table.
+fn wasmtime_dependency_line(manifest: &str) -> Option<&str> {
+    manifest
         .lines()
-        .find(|l| l.trim_start().starts_with("wasmtime"))
-        .unwrap_or("");
-    if let Some(rest) = line.split("version").nth(1) {
-        if let Some(start) = rest.find('"') {
-            let after = &rest[start + 1..];
-            if let Some(end) = after.find('"') {
-                return &after[..end];
-            }
-        }
-    }
-    "unknown"
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .skip_while(|line| {
+            let (header, _) = line.split_once('#').unwrap_or((line, ""));
+            header.trim_end() != "[dependencies]"
+        })
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find(|line| {
+            line.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "wasmtime")
+        })
+}
+
+fn wasmtime_version_from_manifest(manifest: &str) -> Option<&str> {
+    let (_, spec) = wasmtime_dependency_line(manifest)?.split_once('=')?;
+    let spec = spec.trim_start();
+    let version = if let Some(fields) = spec.strip_prefix('{') {
+        fields
+            .split(',')
+            .filter_map(|field| field.split_once('='))
+            .find(|(key, _)| key.trim() == "version")?
+            .1
+            .trim_start()
+    } else {
+        spec
+    };
+    let (version, _) = version.strip_prefix('"')?.split_once('"')?;
+    Some(version)
+}
+
+/// Reports the Wasmtime version from the manifest embedded at build time.
+fn wasmtime_version() -> &'static str {
+    wasmtime_version_from_manifest(include_str!("../Cargo.toml")).unwrap_or("unknown")
 }
 
 /// `static native String wasmtimeVersion()`
@@ -3924,6 +4024,50 @@ mod tests {
 
     /// Mirrors `WasmModuleOptions.DEFAULT_MAX_MODULE_BYTES` (64 MiB).
     const DEFAULT_MAX_MODULE_BYTES: usize = 64 * 1024 * 1024;
+
+    #[test]
+    fn clearing_host_memory_hides_and_restores_the_outer_view() {
+        let mut module_a = [1, 2, 3];
+        {
+            let _outer = HostMemoryGuard::enter(module_a.as_mut_ptr(), module_a.len());
+            assert_eq!(with_host_memory_view(|memory| Ok(memory[0])).unwrap(), 1);
+            {
+                let _inner = HostMemoryGuard::clear();
+                assert!(with_host_memory_view(|memory| Ok(memory.len())).is_err());
+            }
+            with_host_memory_view(|memory| {
+                memory[0] = 4;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(module_a, [4, 2, 3]);
+        assert!(with_host_memory_view(|memory| Ok(memory.len())).is_err());
+    }
+
+    #[test]
+    fn wasi_strings_reject_embedded_nul() {
+        for (args, vars, label) in [
+            (vec!["arg\0tail".into()], vec![], "wasiArgs[0]"),
+            (
+                vec![],
+                vec![("KEY\0TAIL".into(), "value".into())],
+                "wasiEnvKeys[0]",
+            ),
+            (
+                vec![],
+                vec![("KEY".into(), "val\0ue".into())],
+                "wasiEnvValues[0]",
+            ),
+        ] {
+            let error = validate_wasi_strings(&args, &vars).unwrap_err();
+            assert_eq!(error.to_string(), format!("{label} must not contain NUL"));
+        }
+        for key in ["", "KEY=VALUE"] {
+            assert!(validate_wasi_strings(&[], &[(key.into(), "value".into())]).is_err());
+        }
+        validate_wasi_strings(&["".into()], &[("KEY".into(), "a=b".into())]).unwrap();
+    }
 
     const ADD_WAT: &str = r#"(module
         (func (export "add") (param i32 i32) (result i32)
@@ -4186,7 +4330,9 @@ mod tests {
     #[test]
     fn unlimited_instances_use_a_matching_engine_without_fuel() {
         let bytes = TYPED_WAT.as_bytes();
-        let compiled = compile_impl(bytes, DEFAULT_MAX_MODULE_BYTES, None, false).unwrap();
+        let compiled = compile_impl(bytes, DEFAULT_MAX_MODULE_BYTES, None, 0, false).unwrap();
+        let entry = compiled_modules().get_cloned(compiled).unwrap();
+        assert!(Engine::same(entry.initial.engine(), engine_for(0, false).unwrap()));
         let handle = instantiate_compiled_impl(compiled, 0, 60, DEFAULT_MEMORY_LIMIT_BYTES, &[], None, false)
             .unwrap();
         release_compiled_impl(compiled);
@@ -4357,6 +4503,50 @@ mod tests {
     }
 
     #[test]
+    fn invoke_bytes_cancels_before_the_target_runs() {
+        let wat = r#"(module
+            (memory (export "memory") 1)
+            (func (export "wasmcore_alloc") (param i32) (result i32) i32.const 16)
+            (func (export "spin") (param i32 i32) (result i64)
+                (loop $spin (br $spin))
+                i64.const 0))"#;
+        let handle = load_impl(
+            wat.as_bytes(),
+            // Keep the regression bounded even if the untimed loop starts running.
+            10_000,
+            0,
+            DEFAULT_MEMORY_LIMIT_BYTES,
+            DEFAULT_MAX_MODULE_BYTES,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let result = with_instance(handle, |instance| {
+            let id = instance.resolve_function("spin".to_owned())?;
+            for target in [FunctionTarget::Name("spin"), FunctionTarget::Id(id)] {
+                let error = instance
+                    .invoke_bytes(target, 1, |destination| {
+                        // Allocation has returned and the phase-two deadline is still unarmed.
+                        destination.copy_from_slice(b"x");
+                        assert!(cancel_impl(handle));
+                        Ok(())
+                    })
+                    .unwrap_err();
+                let cancelled = error
+                    .downcast_ref::<CallCancelled>()
+                    .unwrap_or_else(|| panic!("{error:#}"));
+                assert_eq!(cancelled.function, "spin");
+                assert!(instance.store.data().interrupt_reason.is_none());
+            }
+            Ok(())
+        });
+        unload_impl(handle);
+        result.unwrap();
+    }
+
+    #[test]
     fn call_bytes_into_writes_to_the_provided_output_buffer() {
         let handle = load(ECHO_WAT.as_bytes());
 
@@ -4437,9 +4627,79 @@ mod tests {
     }
 
     #[test]
+    fn shared_wasi_linker_uses_each_stores_arguments() {
+        let wasm = br#"(module
+            (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "argc") (result i32)
+                i32.const 0 i32.const 4 call $sizes drop
+                i32.const 0 i32.load))"#;
+        let handles = [1, 3].map(|count| {
+            std::thread::spawn(move || {
+                let config = WasiConfig {
+                    args: vec!["arg".to_owned(); count],
+                    env: Vec::new(),
+                    capture_output: false,
+                    max_output_bytes: 0,
+                    allow_clock: false,
+                    allow_random: false,
+                    on_stdout: None,
+                    on_stderr: None,
+                };
+                let handle = load_impl(
+                    wasm, 1_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES,
+                    &[], Some(&config), None, false,
+                ).unwrap();
+                let argc = call_int0_impl(handle, "argc").unwrap();
+                unload_impl(handle);
+                assert_eq!(argc as usize, count);
+            })
+        });
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
     fn wasmtime_version_is_non_empty() {
         let v = wasmtime_version();
         assert!(!v.is_empty() && v != "unknown", "unexpected version: {v}");
+    }
+
+    #[test]
+    fn wasmtime_parser_matches_only_the_exact_dependency() {
+        let manifest = r#"
+[package]
+wasmtime = "1.0"
+
+[dev-dependencies]
+wasmtime = "2.0"
+
+[dependencies] # Runtime dependencies
+# wasmtime = "0.0"
+wasmtime-wasi = "99.0"
+  wasmtime = "52.0.1"
+
+[profile.release]
+wasmtime = "3.0"
+"#;
+        assert_eq!(
+            wasmtime_dependency_line(manifest),
+            Some(r#"wasmtime = "52.0.1""#)
+        );
+        assert_eq!(wasmtime_version_from_manifest(manifest), Some("52.0.1"));
+        assert_eq!(
+            wasmtime_version_from_manifest(
+                "[dependencies]\nwasmtime = { version = \"52.0.1\", features = [] }"
+            ),
+            Some("52.0.1")
+        );
+        assert_eq!(
+            wasmtime_dependency_line(
+                "[dependencies]\nwasmtime-wasi = \"99.0\"\n[dev-dependencies]\nwasmtime = \"2.0\""
+            ),
+            None
+        );
     }
 
     #[test]
@@ -4549,7 +4809,7 @@ mod tests {
             let dir_c = dir.clone();
             let bytes_c = bytes.clone();
             threads.push(std::thread::spawn(move || {
-                let h = compile_impl(&bytes_c, DEFAULT_MAX_MODULE_BYTES, Some(&dir_c), false).unwrap();
+                let h = compile_impl(&bytes_c, DEFAULT_MAX_MODULE_BYTES, Some(&dir_c), 1, false).unwrap();
                 let inst = instantiate_compiled_impl(
                     h, 0, 0, DEFAULT_MEMORY_LIMIT_BYTES, &[], None
                 , false).unwrap();
@@ -4561,7 +4821,13 @@ mod tests {
         for t in threads {
             t.join().expect("concurrent cache compile panicked");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries.iter().all(|path| path.extension().is_some_and(|ext| ext == "cwasm")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -4721,7 +4987,7 @@ mod tests {
 
     #[test]
     fn compiled_modules_can_be_instantiated_many_times() {
-        let compiled = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None, false).unwrap();
+        let compiled = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None, 1, false).unwrap();
         assert!(compiled > 0);
 
         let first = instantiate_compiled_impl(
@@ -4768,15 +5034,15 @@ mod tests {
         unload_impl(second);
 
         // Invalid wasm is rejected at compile time as a load failure; valid handles release cleanly.
-        let error = compile_impl(b"not wasm", DEFAULT_MAX_MODULE_BYTES, None, false).unwrap_err();
+        let error = compile_impl(b"not wasm", DEFAULT_MAX_MODULE_BYTES, None, 0, false).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
-        let valid = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None, false).unwrap();
+        let valid = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None, 1, false).unwrap();
         release_compiled_impl(valid);
     }
 
     #[test]
     fn max_module_bytes_is_enforced_at_compile_time() {
-        let error = compile_impl(ADD_WAT.as_bytes(), 8, None, false).unwrap_err();
+        let error = compile_impl(ADD_WAT.as_bytes(), 8, None, 1, false).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{:#}", error).contains("too large"), "{error:#}");
 
@@ -4794,7 +5060,7 @@ mod tests {
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{:#}", error).contains("too large"), "{error:#}");
 
-        let compiled = compile_impl(ADD_WAT.as_bytes(), 1024, None, false).unwrap();
+        let compiled = compile_impl(ADD_WAT.as_bytes(), 1024, None, 1, false).unwrap();
         release_compiled_impl(compiled);
         let loaded = load_impl(
             ADD_WAT.as_bytes(),

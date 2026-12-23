@@ -32,6 +32,7 @@ const RIGHTS_FD_WRITE: u64 = 1 << 6;
 
 const FD_STDOUT: i32 = 1;
 const FD_STDERR: i32 = 2;
+const IOV_MAX: usize = 1024;
 
 /// Immutable configuration passed from Java when instantiating or reloading a module.
 #[derive(Clone, Debug)]
@@ -66,8 +67,8 @@ impl OutputBuffer {
         }
     }
 
-    /// Writes `chunk` to the capture buffer (if enabled) and returns the slice to
-    /// stream to the Java callback (capped at `max_bytes`), if a callback is configured.
+    /// Captures the bytes and prepares callback text when enabled. Each budget
+    /// is capped at `max_bytes` between drains of this stream.
     fn write(&mut self, chunk: &[u8]) -> Option<(Arc<GlobalObject>, String)> {
         if chunk.is_empty() || self.max_bytes == 0 {
             return None;
@@ -108,6 +109,7 @@ impl OutputBuffer {
     }
 
     fn drain(&mut self) -> Vec<u8> {
+        self.streamed_bytes = 0;
         std::mem::take(&mut self.bytes)
     }
 }
@@ -279,6 +281,13 @@ fn write_string_table(
 
 /// Registers the minimal `wasi_snapshot_preview1` imports on `linker`.
 pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<()> {
+    register_wasi_preview1_with_output(linker, invoke_output_callback)
+}
+
+fn register_wasi_preview1_with_output(
+    linker: &mut Linker<StoreData>,
+    dispatch_output: impl Fn(&GlobalObject, &str) + Send + Sync + 'static,
+) -> Result<()> {
     let wrap_err = |name: &str, err: wasmtime::Error| {
         load_failure(format!(
             "failed to register WASI import `{WASI_MODULE}.{name}`: {:#}",
@@ -290,12 +299,12 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
         .func_wrap(
             WASI_MODULE,
             "fd_write",
-            |mut caller: Caller<'_, StoreData>,
-             fd: i32,
-             iovs: i32,
-             iovs_len: i32,
-             nwritten: i32|
-             -> i32 {
+            move |mut caller: Caller<'_, StoreData>,
+                  fd: i32,
+                  iovs: i32,
+                  iovs_len: i32,
+                  nwritten: i32|
+                  -> i32 {
                 if fd != FD_STDOUT && fd != FD_STDERR {
                     return ERRNO_BADF;
                 }
@@ -306,9 +315,7 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                 let count = iovs_len as u32 as usize;
                 let nwritten_ptr = nwritten as u32 as usize;
 
-                // Validate the iovec table bounds before walking it and cap host-side
-                // buffering strictly to the remaining capture/stream budget so a malicious
-                // guest cannot trigger host OOM by passing huge iovs_len or repeating slices.
+                // Bound the host copy even if the guest repeats slices.
                 let (remaining_capture, remaining_stream) = {
                     let Some(wasi) = caller.data().wasi.as_ref() else {
                         return ERRNO_NOSYS;
@@ -333,12 +340,14 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                 };
 
                 let mut total: usize = 0;
-                let mut copied: usize = 0;
-                let mut chunks: Vec<Vec<u8>> = Vec::new();
+                let mut merged = Vec::new();
                 {
                     let data = memory.data(&caller);
                     if iovs_end > data.len() || nwritten_end > data.len() {
                         return ERRNO_FAULT;
+                    }
+                    if count > IOV_MAX {
+                        return ERRNO_INVAL;
                     }
                     for i in 0..count {
                         let entry_off = iovs_ptr + i * 8;
@@ -356,12 +365,13 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                         let Some(slice) = data.get(start..end) else {
                             return ERRNO_FAULT;
                         };
-                        let copy_budget = max_copy.saturating_sub(copied);
-                        if copy_budget > 0 && !slice.is_empty() {
-                            let take = slice.len().min(copy_budget);
-                            chunks.push(slice[..take].to_vec());
-                            copied = copied.saturating_add(take);
+                        let take = slice.len().min(max_copy - merged.len());
+                        let new_len = merged.len() + take;
+                        if new_len > merged.capacity() {
+                            let capacity = merged.capacity().saturating_mul(2).max(new_len);
+                            merged.reserve_exact(capacity.min(max_copy) - merged.len());
                         }
+                        merged.extend_from_slice(&slice[..take]);
                         total = total.saturating_add(len);
                     }
                 }
@@ -371,7 +381,6 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                 memory.data_mut(&mut caller)[nwritten_ptr..nwritten_end]
                     .copy_from_slice(&total_u32.to_le_bytes());
 
-                let mut pending_callbacks: Vec<(Arc<GlobalObject>, String)> = Vec::new();
                 let Some(wasi) = caller.data_mut().wasi.as_mut() else {
                     return ERRNO_NOSYS;
                 };
@@ -380,14 +389,8 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                 } else {
                     &mut wasi.stderr
                 };
-                for chunk in &chunks {
-                    if let Some(item) = target.write(chunk) {
-                        pending_callbacks.push(item);
-                    }
-                }
-
-                for (callback, text) in pending_callbacks {
-                    invoke_output_callback(&callback, &text);
+                if let Some((callback, text)) = target.write(&merged) {
+                    dispatch_output(&callback, &text);
                 }
                 ERRNO_SUCCESS
             },
@@ -731,12 +734,336 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
-    use wasmtime::{Engine, Module, Store};
+    use wasmtime::{Engine, Instance, Module, Store};
+
+    const MEMORY_END: i32 = 65_536;
+
+    const WASI_PROBES: &str = r#"(module
+        (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "environ_sizes_get" (func $environ_sizes_get (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "environ_get" (func $environ_get (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "clock_time_get" (func $clock_time_get (param i32 i64 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "clock_res_get" (func $clock_res_get (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (memory (export "memory") 1)
+        (func (export "args_sizes_get") (param i32 i32) (result i32)
+            (call $args_sizes_get (local.get 0) (local.get 1)))
+        (func (export "args_get") (param i32 i32) (result i32)
+            (call $args_get (local.get 0) (local.get 1)))
+        (func (export "environ_sizes_get") (param i32 i32) (result i32)
+            (call $environ_sizes_get (local.get 0) (local.get 1)))
+        (func (export "environ_get") (param i32 i32) (result i32)
+            (call $environ_get (local.get 0) (local.get 1)))
+        (func (export "clock_time_get") (param i32 i32) (result i32)
+            (call $clock_time_get (local.get 0) (i64.const 0) (local.get 1)))
+        (func (export "clock_res_get") (param i32 i32) (result i32)
+            (call $clock_res_get (local.get 0) (local.get 1)))
+        (func (export "random_get") (param i32 i32) (result i32)
+            (call $random_get (local.get 0) (local.get 1)))
+        (func (export "proc_exit") (param i32)
+            (call $proc_exit (local.get 0))))"#;
+
+    const FD_WRITE_PROBE: &str = r#"(module
+        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "fd_write") (param i32 i32 i32 i32) (result i32)
+            (call $fd_write (local.get 0) (local.get 1) (local.get 2) (local.get 3))))"#;
+
+    fn config() -> WasiConfig {
+        WasiConfig {
+            args: Vec::new(),
+            env: Vec::new(),
+            capture_output: false,
+            max_output_bytes: 0,
+            allow_clock: false,
+            allow_random: false,
+            on_stdout: None,
+            on_stderr: None,
+        }
+    }
+
+    fn instantiate(
+        linker: &Linker<StoreData>,
+        wat: &str,
+        config: &WasiConfig,
+    ) -> (Store<StoreData>, Instance) {
+        let engine = linker.engine();
+        let module = Module::new(engine, wat).unwrap();
+        let mut store = Store::new(
+            engine,
+            crate::build_store_data(1024 * 1024, Arc::new(AtomicBool::new(false)), Some(config)),
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        (store, instance)
+    }
+
+    fn instantiate_wasi(wat: &str, config: &WasiConfig) -> (Store<StoreData>, Instance) {
+        let mut linker = Linker::new(&Engine::default());
+        register_wasi_preview1(&mut linker).unwrap();
+        instantiate(&linker, wat, config)
+    }
+
+    #[test]
+    fn args_get_writes_null_terminated_strings_and_pointers() {
+        let config = WasiConfig {
+            args: vec!["guest".into(), "--flag".into()],
+            ..config()
+        };
+        let (mut store, instance) = instantiate_wasi(WASI_PROBES, &config);
+        let sizes = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "args_sizes_get")
+            .unwrap();
+        let get = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "args_get")
+            .unwrap();
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+
+        assert_eq!(sizes.call(&mut store, (0, 4)).unwrap(), ERRNO_SUCCESS);
+        assert_eq!(get.call(&mut store, (8, 32)).unwrap(), ERRNO_SUCCESS);
+        let data = memory.data(&store);
+        assert_eq!(read_u32_le(data, 0), Some(2));
+        assert_eq!(read_u32_le(data, 4), Some(13));
+        assert_eq!(read_u32_le(data, 8), Some(32));
+        assert_eq!(read_u32_le(data, 12), Some(38));
+        assert_eq!(&data[32..45], b"guest\0--flag\0");
+        assert_eq!(
+            sizes.call(&mut store, (0, MEMORY_END - 3)).unwrap(),
+            ERRNO_FAULT
+        );
+        assert_eq!(
+            get.call(&mut store, (8, MEMORY_END - 12)).unwrap(),
+            ERRNO_FAULT
+        );
+    }
+
+    #[test]
+    fn environ_get_writes_key_value_strings_and_pointers() {
+        let config = WasiConfig {
+            env: vec![("MODE".into(), "test".into()), ("EMPTY".into(), "".into())],
+            ..config()
+        };
+        let (mut store, instance) = instantiate_wasi(WASI_PROBES, &config);
+        let sizes = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "environ_sizes_get")
+            .unwrap();
+        let get = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "environ_get")
+            .unwrap();
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+
+        assert_eq!(sizes.call(&mut store, (0, 4)).unwrap(), ERRNO_SUCCESS);
+        assert_eq!(get.call(&mut store, (8, 32)).unwrap(), ERRNO_SUCCESS);
+        let data = memory.data(&store);
+        assert_eq!(read_u32_le(data, 0), Some(2));
+        assert_eq!(read_u32_le(data, 4), Some(17));
+        assert_eq!(read_u32_le(data, 8), Some(32));
+        assert_eq!(read_u32_le(data, 12), Some(42));
+        assert_eq!(&data[32..49], b"MODE=test\0EMPTY=\0");
+        assert_eq!(
+            sizes.call(&mut store, (0, MEMORY_END - 3)).unwrap(),
+            ERRNO_FAULT
+        );
+        assert_eq!(
+            get.call(&mut store, (8, MEMORY_END - 16)).unwrap(),
+            ERRNO_FAULT
+        );
+    }
+
+    #[test]
+    fn clock_calls_support_realtime_and_monotonic_and_check_permissions() {
+        let config = WasiConfig {
+            allow_clock: true,
+            ..config()
+        };
+        let (mut store, instance) = instantiate_wasi(WASI_PROBES, &config);
+        let time = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "clock_time_get")
+            .unwrap();
+        let res = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "clock_res_get")
+            .unwrap();
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        let read_clock_value = |store: &Store<StoreData>, offset| {
+            u64::from_le_bytes(memory.data(store)[offset..offset + 8].try_into().unwrap())
+        };
+
+        assert_eq!(
+            time.call(&mut store, (CLOCK_REALTIME, 0)).unwrap(),
+            ERRNO_SUCCESS
+        );
+        assert!(read_clock_value(&store, 0) > 0);
+        let start = store.data().wasi.as_ref().unwrap().monotonic_start;
+        let before = start.elapsed().as_nanos();
+        assert_eq!(
+            time.call(&mut store, (CLOCK_MONOTONIC, 8)).unwrap(),
+            ERRNO_SUCCESS
+        );
+        let after = start.elapsed().as_nanos();
+        assert!((before..=after).contains(&u128::from(read_clock_value(&store, 8))));
+
+        assert_eq!(
+            res.call(&mut store, (CLOCK_REALTIME, 16)).unwrap(),
+            ERRNO_SUCCESS
+        );
+        assert_eq!(read_clock_value(&store, 16), 1_000);
+        assert_eq!(
+            res.call(&mut store, (CLOCK_MONOTONIC, 24)).unwrap(),
+            ERRNO_SUCCESS
+        );
+        assert_eq!(read_clock_value(&store, 24), 1);
+
+        for call in [&time, &res] {
+            assert_eq!(call.call(&mut store, (i32::MAX, 0)).unwrap(), ERRNO_INVAL);
+        }
+        store.data_mut().wasi.as_mut().unwrap().allow_clock = false;
+        for call in [&time, &res] {
+            assert_eq!(
+                call.call(&mut store, (CLOCK_REALTIME, 0)).unwrap(),
+                ERRNO_NOSYS
+            );
+        }
+    }
+
+    #[test]
+    fn random_get_fills_guest_memory_and_checks_bounds_and_permissions() {
+        let config = WasiConfig {
+            allow_random: true,
+            ..config()
+        };
+        let (mut store, instance) = instantiate_wasi(WASI_PROBES, &config);
+        let get = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "random_get")
+            .unwrap();
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        assert_eq!(get.call(&mut store, (1, 32)).unwrap(), ERRNO_SUCCESS);
+        let data = memory.data(&store);
+        assert_ne!(data[1..33], [0; 32]);
+        assert_eq!(data[0], 0);
+        assert_eq!(data[33], 0);
+        assert_eq!(
+            get.call(&mut store, (MEMORY_END - 1, 2)).unwrap(),
+            ERRNO_FAULT
+        );
+
+        store.data_mut().wasi.as_mut().unwrap().allow_random = false;
+        assert_eq!(get.call(&mut store, (1, 32)).unwrap(), ERRNO_NOSYS);
+    }
+
+    #[test]
+    fn proc_exit_preserves_the_exact_exit_code() {
+        let (mut store, instance) = instantiate_wasi(WASI_PROBES, &config());
+        let exit = instance
+            .get_typed_func::<i32, ()>(&mut store, "proc_exit")
+            .unwrap();
+        let error = exit.call(&mut store, 0x1234_5678).unwrap_err();
+        assert_eq!(error.downcast_ref::<ProcExit>().unwrap().code, 0x1234_5678);
+    }
+
+    #[test]
+    fn fd_write_rejects_in_bounds_iov_count_above_limit() {
+        let (mut store, instance) = instantiate_wasi(FD_WRITE_PROBE, &config());
+        let write = instance
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "fd_write")
+            .unwrap();
+        let count = IOV_MAX as i32;
+        // The zeroed iovec entries are individually valid and there is no output budget.
+        assert_eq!(
+            write
+                .call(&mut store, (FD_STDOUT, 0, count, MEMORY_END - 4))
+                .unwrap(),
+            ERRNO_SUCCESS
+        );
+        assert_eq!(
+            write
+                .call(&mut store, (FD_STDOUT, 0, count + 1, MEMORY_END - 4))
+                .unwrap(),
+            ERRNO_INVAL
+        );
+        assert_eq!(
+            write
+                .call(&mut store, (FD_STDOUT, 0, count + 1, MEMORY_END - 3))
+                .unwrap(),
+            ERRNO_FAULT
+        );
+    }
+
+    #[test]
+    fn fd_write_delivers_utf8_split_across_iovecs_in_one_callback() {
+        let config = WasiConfig {
+            capture_output: true,
+            max_output_bytes: 4,
+            // The test dispatches text to Rust without accessing the Java reference.
+            on_stdout: Some(Arc::new(GlobalObject::null())),
+            ..config()
+        };
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let callback_output = received.clone();
+        let mut linker = Linker::new(&Engine::default());
+        register_wasi_preview1_with_output(&mut linker, move |_, text| {
+            callback_output.lock().unwrap().push(text.to_owned());
+        })
+        .unwrap();
+        let (mut store, instance) = instantiate(&linker, FD_WRITE_PROBE, &config);
+        let write = instance
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "fd_write")
+            .unwrap();
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        let data = memory.data_mut(&mut store);
+        assert!(write_u32_le(data, 0, 64));
+        assert!(write_u32_le(data, 4, 2));
+        assert!(write_u32_le(data, 8, 80));
+        assert!(write_u32_le(data, 12, 2));
+        let utf8 = "🦀".as_bytes();
+        data[64..66].copy_from_slice(&utf8[..2]);
+        data[80..82].copy_from_slice(&utf8[2..]);
+
+        assert_eq!(
+            write.call(&mut store, (FD_STDOUT, 0, 2, 16)).unwrap(),
+            ERRNO_SUCCESS
+        );
+        assert_eq!(read_u32_le(memory.data(&store), 16), Some(4));
+        assert_eq!(*received.lock().unwrap(), ["🦀"]);
+        assert_eq!(store.data_mut().wasi.as_mut().unwrap().drain_stdout(), utf8);
+    }
+
+    #[test]
+    fn draining_one_stream_renews_its_output_budgets() {
+        let callback = Arc::new(GlobalObject::null());
+        let config = WasiConfig {
+            capture_output: true,
+            max_output_bytes: 3,
+            on_stdout: Some(callback.clone()),
+            on_stderr: Some(callback),
+            ..config()
+        };
+        let mut wasi = WasiState::new(&config);
+
+        assert_eq!(wasi.stdout.write(b"ab").unwrap().1, "ab");
+        assert_eq!(wasi.stdout.write(b"cde").unwrap().1, "c");
+        assert!(wasi.stdout.write(b"f").is_none());
+        assert_eq!(wasi.stderr.write(b"1234").unwrap().1, "123");
+
+        assert_eq!(wasi.drain_stdout(), b"abc");
+        assert_eq!(wasi.stdout.remaining_stream(), 3);
+        assert_eq!(wasi.stderr.remaining_stream(), 0);
+        assert_eq!(wasi.stdout.write(b"ghij").unwrap().1, "ghi");
+        assert_eq!(wasi.drain_stdout(), b"ghi");
+        assert_eq!(wasi.drain_stderr(), b"123");
+        assert_eq!(wasi.stderr.remaining_stream(), 3);
+
+        let mut stream_only = OutputBuffer::new(false, 3, config.on_stdout);
+        assert_eq!(stream_only.write(b"abcd").unwrap().1, "abc");
+        assert!(stream_only.write(b"e").is_none());
+        assert!(stream_only.drain().is_empty());
+        assert_eq!(stream_only.write(b"f").unwrap().1, "f");
+    }
 
     #[test]
     fn fd_write_rejects_huge_iovs_and_caps_capture() {
-        let engine = Engine::default();
         let wat = r#"(module
             (import "wasi_snapshot_preview1" "fd_write"
                 (func $fd_write (param i32 i32 i32 i32) (result i32)))
@@ -756,25 +1083,12 @@ mod tests {
                 (i32.store (i32.const 12) (i32.const 12))
                 (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 2) (i32.const 32)))
                 (i32.load (i32.const 32))))"#;
-        let module = Module::new(&engine, wat).unwrap();
-        let mut linker: Linker<StoreData> = Linker::new(&engine);
-        register_wasi_preview1(&mut linker).unwrap();
-
         let config = WasiConfig {
-            args: Vec::new(),
-            env: Vec::new(),
             capture_output: true,
             max_output_bytes: 5,
-            allow_clock: false,
-            allow_random: false,
-            on_stdout: None,
-            on_stderr: None,
+            ..config()
         };
-        let mut store = Store::new(
-            &engine,
-            crate::build_store_data(1024 * 1024, Arc::new(AtomicBool::new(false)), Some(&config)),
-        );
-        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let (mut store, instance) = instantiate_wasi(wat, &config);
 
         let huge = instance
             .get_typed_func::<(), i32>(&mut store, "write_huge_iovs")
@@ -785,12 +1099,23 @@ mod tests {
             .get_typed_func::<(), i32>(&mut store, "write_out_of_bounds_count")
             .unwrap();
         assert_eq!(out_of_bounds.call(&mut store, ()).unwrap(), ERRNO_FAULT);
-        assert!(store.data_mut().wasi.as_mut().unwrap().drain_stdout().is_empty());
+        assert!(
+            store
+                .data_mut()
+                .wasi
+                .as_mut()
+                .unwrap()
+                .drain_stdout()
+                .is_empty()
+        );
 
         let repeated = instance
             .get_typed_func::<(), i32>(&mut store, "write_repeated")
             .unwrap();
         assert_eq!(repeated.call(&mut store, ()).unwrap(), 24);
-        assert_eq!(store.data_mut().wasi.as_mut().unwrap().drain_stdout(), b"hello");
+        assert_eq!(
+            store.data_mut().wasi.as_mut().unwrap().drain_stdout(),
+            b"hello"
+        );
     }
 }

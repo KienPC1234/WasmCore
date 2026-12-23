@@ -30,10 +30,10 @@ import java.util.concurrent.TimeUnit;
 @State(Scope.Thread)
 public class PathfindingBenchmark {
 
-    private static final int SEED = 42;
-    private static final int SX = 1, SY = 1, SZ = 1;
-    private static final int GX = 30, GY = 14, GZ = 30;
-    private static final int RUNS = 16;
+    private int seed;
+    private int sx, sy, sz;
+    private int gx, gy, gz;
+    private int runs;
 
     private PathfindingGenerator.Scratch scratch;
     private WasmModule meteredModule;
@@ -45,6 +45,11 @@ public class PathfindingBenchmark {
 
     @Setup(Level.Trial)
     public void setup() throws IOException {
+        seed = 42;
+        sx = 1; sy = 1; sz = 1;
+        gx = 30; gy = 14; gz = 30;
+        runs = 16;
+
         Path wasmPath = Path.of(System.getProperty("wasmcore.bench.pathfind.wasm"));
         byte[] wasmBytes = Files.readAllBytes(wasmPath);
 
@@ -56,14 +61,14 @@ public class PathfindingBenchmark {
         fastFn = fastModule.resolveFunction("solve_astar_batch");
 
         inputDirect = ByteBuffer.allocateDirect(32).order(ByteOrder.LITTLE_ENDIAN);
-        inputDirect.putInt(0, SEED);
-        inputDirect.putInt(4, SX);
-        inputDirect.putInt(8, SY);
-        inputDirect.putInt(12, SZ);
-        inputDirect.putInt(16, GX);
-        inputDirect.putInt(20, GY);
-        inputDirect.putInt(24, GZ);
-        inputDirect.putInt(28, RUNS);
+        inputDirect.putInt(0, seed);
+        inputDirect.putInt(4, sx);
+        inputDirect.putInt(8, sy);
+        inputDirect.putInt(12, sz);
+        inputDirect.putInt(16, gx);
+        inputDirect.putInt(20, gy);
+        inputDirect.putInt(24, gz);
+        inputDirect.putInt(28, runs);
 
         outputDirect = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
     }
@@ -81,14 +86,14 @@ public class PathfindingBenchmark {
     @Benchmark
     public long javaIdiomatic() {
         PathfindingGenerator.Result r =
-                PathfindingGenerator.solveIdiomatic(SEED, SX, SY, SZ, GX, GY, GZ, RUNS);
+                PathfindingGenerator.solveIdiomatic(seed, sx, sy, sz, gx, gy, gz, runs);
         return r.totalCost() ^ r.totalExpanded();
     }
 
     @Benchmark
     public long javaOptimized() {
         PathfindingGenerator.Result r =
-                PathfindingGenerator.solveOptimized(scratch, SEED, SX, SY, SZ, GX, GY, GZ, RUNS);
+                PathfindingGenerator.solveOptimized(scratch, seed, sx, sy, sz, gx, gy, gz, runs);
         return r.totalCost() ^ r.totalExpanded();
     }
 
