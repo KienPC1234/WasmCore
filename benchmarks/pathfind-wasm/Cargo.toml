@@ -1,0 +1,21 @@
+[package]
+name = "wasmcore-pathfind-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "3D voxel A* pathfinding benchmark compiled to WebAssembly for WasmCore."
+license = "MIT"
+publish = false
+
+[lib]
+name = "pathfind_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+wasmcore-guest = { path = "../../wasmcore-guest" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

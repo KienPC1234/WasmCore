@@ -7,11 +7,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -42,7 +41,7 @@ import java.util.function.Supplier;
  * thread-safe and does not wait for the call.
  *
  * <h2>Limits, timeouts and typed failures</h2>
- * <p>Every call receives a fresh fuel budget ({@link WasmModuleOptions#fuelLimit()}),
+ * <p>Every call receives a fresh fuel budget when enabled ({@link WasmModuleOptions#fuelLimit()}),
  * wall-clock deadline ({@link WasmModuleOptions#timeoutMillis()}) and shares the
  * module's linear-memory limit ({@link WasmModuleOptions#memoryLimitBytes()}).
  * Failures are reported as specific {@link WasmExecutionException} subclasses:
@@ -73,8 +72,33 @@ public final class WasmModule implements AutoCloseable {
      * Handles currently executing on this thread (call, hot reload or close). Used to
      * reject re-entrant operations instead of deadlocking on the native instance lock.
      */
-    private static final ThreadLocal<Set<Long>> ACTIVE_HANDLES =
-            ThreadLocal.withInitial(HashSet::new);
+    private static final ThreadLocal<ActiveHandles> ACTIVE_HANDLES =
+            ThreadLocal.withInitial(ActiveHandles::new);
+
+    private static final class ActiveHandles {
+        private long[] handles = new long[4];
+        private int depth;
+
+        boolean contains(long handle) {
+            for (int index = 0; index < depth; index++) {
+                if (handles[index] == handle) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void push(long handle) {
+            if (depth == handles.length) {
+                handles = Arrays.copyOf(handles, depth * 2);
+            }
+            handles[depth++] = handle;
+        }
+
+        void pop() {
+            depth--;
+        }
+    }
 
     /** File this module was loaded from and reloads from, or {@code null} for in-memory modules. */
     private final Path wasmPath;
@@ -108,11 +132,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public void callVoid(String funcName) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        guarded(current, "callVoid", () -> {
+        long current = enterCall("callVoid");
+        try {
             NativeBindings.callVoid(current, funcName);
-            return null;
-        });
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -129,8 +154,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public int callInt(String funcName) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callInt", () -> NativeBindings.callInt0(current, funcName));
+        long current = enterCall("callInt");
+        try {
+            return NativeBindings.callInt0(current, funcName);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -148,8 +177,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public int callInt(String funcName, int a) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callInt", () -> NativeBindings.callInt1(current, funcName, a));
+        long current = enterCall("callInt");
+        try {
+            return NativeBindings.callInt1(current, funcName, a);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -168,8 +201,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public int callInt(String funcName, int a, int b) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callInt", () -> NativeBindings.callInt(current, funcName, a, b));
+        long current = enterCall("callInt");
+        try {
+            return NativeBindings.callInt(current, funcName, a, b);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -186,8 +223,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public long callLong(String funcName) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callLong", () -> NativeBindings.callLong0(current, funcName));
+        long current = enterCall("callLong");
+        try {
+            return NativeBindings.callLong0(current, funcName);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -205,8 +246,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public long callLong(String funcName, long a) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callLong", () -> NativeBindings.callLong1(current, funcName, a));
+        long current = enterCall("callLong");
+        try {
+            return NativeBindings.callLong1(current, funcName, a);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -225,8 +270,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public long callLong(String funcName, long a, long b) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callLong", () -> NativeBindings.callLong(current, funcName, a, b));
+        long current = enterCall("callLong");
+        try {
+            return NativeBindings.callLong(current, funcName, a, b);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -243,8 +292,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public double callDouble(String funcName) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callDouble", () -> NativeBindings.callDouble0(current, funcName));
+        long current = enterCall("callDouble");
+        try {
+            return NativeBindings.callDouble0(current, funcName);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -262,8 +315,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public double callDouble(String funcName, double a) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callDouble", () -> NativeBindings.callDouble1(current, funcName, a));
+        long current = enterCall("callDouble");
+        try {
+            return NativeBindings.callDouble1(current, funcName, a);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -282,8 +339,12 @@ public final class WasmModule implements AutoCloseable {
      */
     public double callDouble(String funcName, double a, double b) {
         Objects.requireNonNull(funcName, "funcName");
-        long current = requireOpenHandle();
-        return guarded(current, "callDouble", () -> NativeBindings.callDouble(current, funcName, a, b));
+        long current = enterCall("callDouble");
+        try {
+            return NativeBindings.callDouble(current, funcName, a, b);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -317,8 +378,8 @@ public final class WasmModule implements AutoCloseable {
      * @param funcName name of the exported function
      * @param args     boxed arguments matching the export's parameter types
      * @return the boxed results (empty for {@code () -> ()})
-     * @throws IllegalArgumentException if an argument is not {@code Integer}, {@code Long},
-     *                                  {@code Float} or {@code Double}
+     * @throws IllegalArgumentException if an argument is {@code null} or not {@code Integer},
+     *                                  {@code Long}, {@code Float} or {@code Double}
      * @throws WasmExecutionException   if the export is missing, the argument count or types
      *                                  do not match its signature, it uses unsupported value
      *                                  types, it traps/runs out of fuel or time, a host
@@ -326,7 +387,6 @@ public final class WasmModule implements AutoCloseable {
      * @throws IllegalStateException    if this module has been closed or is already
      *                                  executing on the calling thread
      * @throws NullPointerException     if {@code funcName} or {@code args} is {@code null}
-     *                                  (or an element is {@code null})
      */
     public Object[] call(String funcName, Object... args) {
         Objects.requireNonNull(funcName, "funcName");
@@ -473,6 +533,23 @@ public final class WasmModule implements AutoCloseable {
     // ------------------------------------------------------------------
 
     /**
+     * Resolves a function in the current instance for repeated typed calls.
+     * Resolve it again after a successful hot reload.
+     *
+     * @throws WasmExecutionException if the export is missing or has no supported signature
+     * @throws IllegalStateException if the module is closed or already executing on this thread
+     */
+    public WasmFunction resolveFunction(String name) {
+        Objects.requireNonNull(name, "name");
+        long current = enterCall("resolveFunction");
+        try {
+            return new WasmFunction(this, NativeBindings.resolveFunction(current, name));
+        } finally {
+            exitCall();
+        }
+    }
+
+    /**
      * Calls an exported byte-buffer function with signature {@code (i32, i32) -> i64},
      * returning the output as a new Java array.
      *
@@ -496,8 +573,12 @@ public final class WasmModule implements AutoCloseable {
     public byte[] callBytes(String funcName, byte[] input) {
         Objects.requireNonNull(funcName, "funcName");
         Objects.requireNonNull(input, "input");
-        long current = requireOpenHandle();
-        return guarded(current, "callBytes", () -> NativeBindings.callBytes(current, funcName, input));
+        long current = enterCall("callBytes");
+        try {
+            return NativeBindings.callBytes(current, funcName, input);
+        } finally {
+            exitCall();
+        }
     }
 
     /**
@@ -517,8 +598,8 @@ public final class WasmModule implements AutoCloseable {
      *   <li>The output is written at {@code output.position()}; on success the output
      *       position is advanced by the number of bytes written. The output buffer must
      *       be direct and writable.</li>
-     *   <li>Passing the same buffer for input and output works (the input region is
-     *       staged before the overlapping output region is written).</li>
+     *   <li>Input and output regions can overlap. Input is copied into guest memory
+     *       before the output is written.</li>
      *   <li>If the guest's result does not fit in {@code output.remaining()}, a
      *       {@link WasmExecutionException} is thrown and the output position is left
      *       unchanged.</li>
@@ -539,6 +620,21 @@ public final class WasmModule implements AutoCloseable {
      */
     public int callBytes(String funcName, ByteBuffer input, ByteBuffer output) {
         Objects.requireNonNull(funcName, "funcName");
+        validateDirectBuffers(input, output);
+
+        long current = enterCall("callBytes");
+        try {
+            int outputOffset = output.position();
+            int written = NativeBindings.callBytesDirect(
+                    current, funcName, input, input.position(), input.remaining(), output, outputOffset, output.remaining());
+            output.position(outputOffset + written);
+            return written;
+        } finally {
+            exitCall();
+        }
+    }
+
+    static void validateDirectBuffers(ByteBuffer input, ByteBuffer output) {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(output, "output");
         if (!input.isDirect()) {
@@ -552,19 +648,6 @@ public final class WasmModule implements AutoCloseable {
         if (output.isReadOnly()) {
             throw new IllegalArgumentException("output ByteBuffer must be writable");
         }
-
-        long current = requireOpenHandle();
-        int inputOffset = input.position();
-        int inputLength = input.remaining();
-        int outputOffset = output.position();
-        int outputLength = output.remaining();
-        return guarded(current, "callBytes", () -> {
-            int written = NativeBindings.callBytesDirect(
-                    current, funcName, input, inputOffset, inputLength, output, outputOffset, outputLength);
-            // Only advance the position once the native call has succeeded.
-            output.position(outputOffset + written);
-            return written;
-        });
     }
 
     // ------------------------------------------------------------------
@@ -643,6 +726,8 @@ public final class WasmModule implements AutoCloseable {
                 hostBindings.names(),
                 hostBindings.kinds(),
                 hostBindings.callbacks(),
+                hostBindings.paramSignatures(),
+                hostBindings.resultSignatures(),
                 wasi != null,
                 wasiArgs,
                 wasiEnvKeys,
@@ -650,7 +735,22 @@ public final class WasmModule implements AutoCloseable {
                 wasi != null && wasi.captureOutput(),
                 wasi == null ? 0 : wasi.maxOutputBytes(),
                 wasi != null && wasi.allowClock(),
-                wasi != null && wasi.allowRandom()));
+                wasi != null && wasi.allowRandom(),
+                wasi == null ? null : wasi.onStdout().orElse(null),
+                wasi == null ? null : wasi.onStderr().orElse(null),
+                options.cacheDirectory().map(Path::toString).orElse(null)));
+    }
+
+    /**
+     * Returns the fuel consumed by the most recent guest call on this module, or
+     * {@code 0} before the first call or when fuel metering is disabled.
+     *
+     * @return fuel units consumed by the last call
+     * @throws IllegalStateException if this module has been closed or is executing on this thread
+     */
+    public long lastConsumedFuel() {
+        long current = requireOpenHandle();
+        return guarded(current, "lastConsumedFuel", () -> NativeBindings.lastConsumedFuel(current));
     }
 
     /**
@@ -805,20 +905,32 @@ public final class WasmModule implements AutoCloseable {
      * thread, rejecting re-entrant use (which would deadlock the native instance lock).
      */
     private <T> T guarded(long currentHandle, String operation, Supplier<T> action) {
-        Set<Long> active = ACTIVE_HANDLES.get();
-        if (!active.add(currentHandle)) {
+        ActiveHandles active = ACTIVE_HANDLES.get();
+        enterOperation(active, currentHandle, operation);
+        try {
+            return action.get();
+        } finally {
+            active.pop();
+        }
+    }
+
+    private static void enterOperation(ActiveHandles active, long currentHandle, String operation) {
+        if (active.contains(currentHandle)) {
             throw new IllegalStateException("Re-entrant " + operation + " on WasmModule handle "
                     + currentHandle + " is not supported (the module is already executing on this thread,"
                     + " for example inside one of its own host functions)");
         }
-        try {
-            return action.get();
-        } finally {
-            active.remove(currentHandle);
-            if (active.isEmpty()) {
-                ACTIVE_HANDLES.remove();
-            }
-        }
+        active.push(currentHandle);
+    }
+
+    long enterCall(String operation) {
+        long current = requireOpenHandle();
+        enterOperation(ACTIVE_HANDLES.get(), current, operation);
+        return current;
+    }
+
+    static void exitCall() {
+        ACTIVE_HANDLES.get().pop();
     }
 
     @Override

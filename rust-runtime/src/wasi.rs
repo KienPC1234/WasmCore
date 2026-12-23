@@ -5,12 +5,14 @@
 //! calls are implemented; filesystem and socket operations are denied by default.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use jni::{JValue, JavaVM};
 use wasmtime::{Caller, Linker, Memory};
 
-use crate::{StoreData, load_failure};
+use crate::{GlobalObject, StoreData, load_failure, metadata, take_pending_exception};
 
 const WASI_MODULE: &str = "wasi_snapshot_preview1";
 
@@ -40,39 +42,94 @@ pub(crate) struct WasiConfig {
     pub(crate) max_output_bytes: usize,
     pub(crate) allow_clock: bool,
     pub(crate) allow_random: bool,
+    pub(crate) on_stdout: Option<Arc<GlobalObject>>,
+    pub(crate) on_stderr: Option<Arc<GlobalObject>>,
 }
 
-/// Capped in-memory byte buffer for stdout or stderr.
+/// Capped in-memory byte buffer plus optional streaming callback for stdout or stderr.
 struct OutputBuffer {
     capture: bool,
     max_bytes: usize,
     bytes: Vec<u8>,
+    streamed_bytes: usize,
+    callback: Option<Arc<GlobalObject>>,
 }
 
 impl OutputBuffer {
-    fn new(capture: bool, max_bytes: usize) -> Self {
+    fn new(capture: bool, max_bytes: usize, callback: Option<Arc<GlobalObject>>) -> Self {
         Self {
             capture,
             max_bytes,
             bytes: Vec::new(),
+            streamed_bytes: 0,
+            callback,
         }
     }
 
-    fn write(&mut self, chunk: &[u8]) {
-        if !self.capture || self.max_bytes == 0 || chunk.is_empty() {
-            return;
+    /// Writes `chunk` to the capture buffer (if enabled) and returns the slice to
+    /// stream to the Java callback (capped at `max_bytes`), if a callback is configured.
+    fn write(&mut self, chunk: &[u8]) -> Option<(Arc<GlobalObject>, String)> {
+        if chunk.is_empty() || self.max_bytes == 0 {
+            return None;
         }
-        let remaining = self.max_bytes.saturating_sub(self.bytes.len());
-        if remaining == 0 {
-            return;
+        if self.capture {
+            let remaining = self.max_bytes.saturating_sub(self.bytes.len());
+            if remaining > 0 {
+                let to_copy = chunk.len().min(remaining);
+                self.bytes.extend_from_slice(&chunk[..to_copy]);
+            }
         }
-        let to_copy = chunk.len().min(remaining);
-        self.bytes.extend_from_slice(&chunk[..to_copy]);
+        if let Some(ref callback) = self.callback {
+            let remaining = self.max_bytes.saturating_sub(self.streamed_bytes);
+            if remaining > 0 {
+                let to_stream = chunk.len().min(remaining);
+                self.streamed_bytes = self.streamed_bytes.saturating_add(to_stream);
+                let text = String::from_utf8_lossy(&chunk[..to_stream]).into_owned();
+                return Some((callback.clone(), text));
+            }
+        }
+        None
+    }
+
+    fn remaining_capture(&self) -> usize {
+        if self.capture {
+            self.max_bytes.saturating_sub(self.bytes.len())
+        } else {
+            0
+        }
+    }
+
+    fn remaining_stream(&self) -> usize {
+        if self.callback.is_some() {
+            self.max_bytes.saturating_sub(self.streamed_bytes)
+        } else {
+            0
+        }
     }
 
     fn drain(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.bytes)
     }
+}
+
+/// Dispatches a chunk to a Java `Consumer<String>`, swallowing any thrown exception so
+/// callback failures cannot crash the JVM or abort guest execution.
+fn invoke_output_callback(callback: &GlobalObject, text: &str) {
+    let Ok(vm) = JavaVM::singleton() else {
+        return;
+    };
+    let _: jni::errors::Result<()> = vm.with_local_frame(4, |env| {
+        let jtext = env.new_string(text)?;
+        // SAFETY: read_wasi_config validates this Consumer, and String is an Object.
+        let result = unsafe {
+            metadata().consumer_accept.call(env, callback.as_ref(), [JValue::Object(jtext.as_ref())])
+        };
+        if result.is_err() && env.exception_check() {
+            let description = take_pending_exception(env);
+            eprintln!("[wasmcore] WASI output callback threw {description}");
+        }
+        Ok(())
+    });
 }
 
 /// Per-store WASI Preview 1 state.
@@ -112,8 +169,16 @@ impl WasiState {
         Self {
             args,
             env,
-            stdout: OutputBuffer::new(config.capture_output, config.max_output_bytes),
-            stderr: OutputBuffer::new(config.capture_output, config.max_output_bytes),
+            stdout: OutputBuffer::new(
+                config.capture_output,
+                config.max_output_bytes,
+                config.on_stdout.clone(),
+            ),
+            stderr: OutputBuffer::new(
+                config.capture_output,
+                config.max_output_bytes,
+                config.on_stderr.clone(),
+            ),
             allow_clock: config.allow_clock,
             allow_random: config.allow_random,
             monotonic_start: Instant::now(),
@@ -241,16 +306,39 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                 let count = iovs_len as u32 as usize;
                 let nwritten_ptr = nwritten as u32 as usize;
 
-                // Collect slices while borrowing memory immutably, then write to StoreData.
+                // Validate the iovec table bounds before walking it and cap host-side
+                // buffering strictly to the remaining capture/stream budget so a malicious
+                // guest cannot trigger host OOM by passing huge iovs_len or repeating slices.
+                let (remaining_capture, remaining_stream) = {
+                    let Some(wasi) = caller.data().wasi.as_ref() else {
+                        return ERRNO_NOSYS;
+                    };
+                    let target = if fd == FD_STDOUT {
+                        &wasi.stdout
+                    } else {
+                        &wasi.stderr
+                    };
+                    (target.remaining_capture(), target.remaining_stream())
+                };
+                let max_copy = remaining_capture.max(remaining_stream);
+
+                let Some(iovs_bytes) = count.checked_mul(8) else {
+                    return ERRNO_FAULT;
+                };
+                let Some(iovs_end) = iovs_ptr.checked_add(iovs_bytes) else {
+                    return ERRNO_FAULT;
+                };
+
                 let mut total: usize = 0;
-                let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(count);
+                let mut copied: usize = 0;
+                let mut chunks: Vec<Vec<u8>> = Vec::new();
                 {
                     let data = memory.data(&caller);
+                    if iovs_end > data.len() {
+                        return ERRNO_FAULT;
+                    }
                     for i in 0..count {
-                        let Some(entry_off) = i.checked_mul(8).and_then(|o| iovs_ptr.checked_add(o))
-                        else {
-                            return ERRNO_FAULT;
-                        };
+                        let entry_off = iovs_ptr + i * 8;
                         let Some(buf_ptr) = read_u32_le(data, entry_off) else {
                             return ERRNO_FAULT;
                         };
@@ -265,11 +353,17 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                         let Some(slice) = data.get(start..end) else {
                             return ERRNO_FAULT;
                         };
-                        chunks.push(slice.to_vec());
+                        let copy_budget = max_copy.saturating_sub(copied);
+                        if copy_budget > 0 && !slice.is_empty() {
+                            let take = slice.len().min(copy_budget);
+                            chunks.push(slice[..take].to_vec());
+                            copied = copied.saturating_add(take);
+                        }
                         total = total.saturating_add(len);
                     }
                 }
 
+                let mut pending_callbacks: Vec<(Arc<GlobalObject>, String)> = Vec::new();
                 let Some(wasi) = caller.data_mut().wasi.as_mut() else {
                     return ERRNO_NOSYS;
                 };
@@ -279,13 +373,18 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                     &mut wasi.stderr
                 };
                 for chunk in &chunks {
-                    target.write(chunk);
+                    if let Some(item) = target.write(chunk) {
+                        pending_callbacks.push(item);
+                    }
                 }
 
                 let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
                 let data_mut = memory.data_mut(&mut caller);
                 if !write_u32_le(data_mut, nwritten_ptr, total_u32) {
                     return ERRNO_FAULT;
+                }
+                for (callback, text) in pending_callbacks {
+                    invoke_output_callback(&callback, &text);
                 }
                 ERRNO_SUCCESS
             },
@@ -624,4 +723,61 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
         .map_err(|e| wrap_err("path_open", e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use wasmtime::{Engine, Module, Store};
+
+    #[test]
+    fn fd_write_rejects_huge_iovs_and_caps_capture() {
+        let engine = Engine::default();
+        let wat = r#"(module
+            (import "wasi_snapshot_preview1" "fd_write"
+                (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 64) "hello world!")
+            (func (export "write_huge_iovs") (result i32)
+                (call $fd_write (i32.const 1) (i32.const 0) (i32.const 0x7fffffff) (i32.const 16)))
+            (func (export "write_repeated") (result i32)
+                ;; Two iovecs pointing to the same 12-byte buffer ("hello world!")
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 12))
+                (i32.store (i32.const 8) (i32.const 64))
+                (i32.store (i32.const 12) (i32.const 12))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 2) (i32.const 32)))
+                (i32.load (i32.const 32))))"#;
+        let module = Module::new(&engine, wat).unwrap();
+        let mut linker: Linker<StoreData> = Linker::new(&engine);
+        register_wasi_preview1(&mut linker).unwrap();
+
+        let config = WasiConfig {
+            args: Vec::new(),
+            env: Vec::new(),
+            capture_output: true,
+            max_output_bytes: 5,
+            allow_clock: false,
+            allow_random: false,
+            on_stdout: None,
+            on_stderr: None,
+        };
+        let mut store = Store::new(
+            &engine,
+            crate::build_store_data(1024 * 1024, Arc::new(AtomicBool::new(false)), Some(&config)),
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+
+        let huge = instance
+            .get_typed_func::<(), i32>(&mut store, "write_huge_iovs")
+            .unwrap();
+        assert_eq!(huge.call(&mut store, ()).unwrap(), ERRNO_FAULT);
+
+        let repeated = instance
+            .get_typed_func::<(), i32>(&mut store, "write_repeated")
+            .unwrap();
+        assert_eq!(repeated.call(&mut store, ()).unwrap(), 24);
+        assert_eq!(store.data_mut().wasi.as_mut().unwrap().drain_stdout(), b"hello");
+    }
 }

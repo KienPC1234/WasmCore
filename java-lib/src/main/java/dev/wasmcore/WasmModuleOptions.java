@@ -1,5 +1,6 @@
 package dev.wasmcore;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -53,6 +54,37 @@ public final class WasmModuleOptions {
             NO_TIMEOUT,
             DEFAULT_MAX_MODULE_BYTES,
             List.of(),
+            null,
+            null);
+
+    /** Default wall-clock timeout for {@link #trustedCompute()}: 5 seconds. */
+    private static final long TRUSTED_COMPUTE_TIMEOUT_MS = 5_000L;
+
+    /** Default fuel limit for {@link #sandboxed()}: 1,000,000 units. */
+    private static final long SANDBOXED_FUEL_LIMIT = 1_000_000L;
+
+    /** Default memory limit for {@link #sandboxed()}: 16 MiB. */
+    private static final long SANDBOXED_MEMORY_LIMIT_BYTES = 16L * 1024 * 1024;
+
+    /** Default wall-clock timeout for {@link #sandboxed()}: 50 milliseconds. */
+    private static final long SANDBOXED_TIMEOUT_MS = 50L;
+
+    private static final WasmModuleOptions TRUSTED_COMPUTE = new WasmModuleOptions(
+            0L,
+            DEFAULT_MEMORY_LIMIT_BYTES,
+            TRUSTED_COMPUTE_TIMEOUT_MS,
+            DEFAULT_MAX_MODULE_BYTES,
+            List.of(),
+            null,
+            null);
+
+    private static final WasmModuleOptions SANDBOXED = new WasmModuleOptions(
+            SANDBOXED_FUEL_LIMIT,
+            SANDBOXED_MEMORY_LIMIT_BYTES,
+            SANDBOXED_TIMEOUT_MS,
+            DEFAULT_MAX_MODULE_BYTES,
+            List.of(),
+            null,
             null);
 
     private final long fuelLimit;
@@ -61,6 +93,7 @@ public final class WasmModuleOptions {
     private final long maxModuleBytes;
     private final List<HostFunctionBinding> hostFunctions;
     private final WasiOptions wasiOptions;
+    private final Path cacheDirectory;
 
     private WasmModuleOptions(
             long fuelLimit,
@@ -68,13 +101,15 @@ public final class WasmModuleOptions {
             long timeoutMillis,
             long maxModuleBytes,
             List<HostFunctionBinding> hostFunctions,
-            WasiOptions wasiOptions) {
+            WasiOptions wasiOptions,
+            Path cacheDirectory) {
         this.fuelLimit = fuelLimit;
         this.memoryLimitBytes = memoryLimitBytes;
         this.timeoutMillis = timeoutMillis;
         this.maxModuleBytes = maxModuleBytes;
         this.hostFunctions = hostFunctions;
         this.wasiOptions = wasiOptions;
+        this.cacheDirectory = cacheDirectory;
     }
 
     /**
@@ -89,9 +124,32 @@ public final class WasmModuleOptions {
     }
 
     /**
+     * Preset optimized for trusted, compute-heavy mod logic (such as chunk or noise
+     * generation): disables fuel metering to run on the fast engine, keeps a 5-second
+     * wall-clock timeout as a safety net, uses the default 256 MiB linear-memory limit,
+     * and leaves WASI disabled.
+     *
+     * @return shared options preset for trusted compute workloads
+     */
+    public static WasmModuleOptions trustedCompute() {
+        return TRUSTED_COMPUTE;
+    }
+
+    /**
+     * Strict preset for untrusted or user-supplied scripts: enables fuel metering
+     * (1,000,000 units per call), caps linear memory at 16 MiB, enforces a 50 ms
+     * wall-clock timeout per call, and leaves WASI disabled.
+     *
+     * @return shared options preset for sandboxed execution
+     */
+    public static WasmModuleOptions sandboxed() {
+        return SANDBOXED;
+    }
+
+    /**
      * Returns the fuel budget granted to each guest call.
      *
-     * @return fuel units per call
+     * @return fuel units per call, or zero if fuel metering is disabled
      */
     public long fuelLimit() {
         return fuelLimit;
@@ -147,6 +205,36 @@ public final class WasmModuleOptions {
     }
 
     /**
+     * Returns the optional on-disk AOT cache directory for compiled modules, or empty
+     * if caching is disabled (the default).
+     */
+    public Optional<Path> cacheDirectory() {
+        return Optional.ofNullable(cacheDirectory);
+    }
+
+    /**
+     * Enables opt-in on-disk AOT caching of compiled Wasmtime modules under
+     * {@code cacheDirectory}. Cache entries are keyed by SHA-256 of the raw module
+     * bytes, Wasmtime version, OS/arch and engine flags. Corrupted entries fall back
+     * silently to normal compilation and are overwritten atomically.
+     *
+     * @throws NullPointerException if {@code cacheDirectory} is {@code null}
+     */
+    public WasmModuleOptions withCacheDirectory(Path cacheDirectory) {
+        Path normalized = Objects.requireNonNull(cacheDirectory, "cacheDirectory")
+                .toAbsolutePath()
+                .normalize();
+        return new WasmModuleOptions(
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, normalized);
+    }
+
+    /** Disables on-disk AOT caching. */
+    public WasmModuleOptions withoutCacheDirectory() {
+        return new WasmModuleOptions(
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, null);
+    }
+
+    /**
      * Returns a copy of these options with WASI Preview 1 enabled using the supplied
      * {@link WasiOptions}.
      *
@@ -157,7 +245,7 @@ public final class WasmModuleOptions {
     public WasmModuleOptions withWasi(WasiOptions wasiOptions) {
         Objects.requireNonNull(wasiOptions, "wasiOptions");
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
     }
 
     /**
@@ -167,7 +255,7 @@ public final class WasmModuleOptions {
      */
     public WasmModuleOptions withoutWasi() {
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, null);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, null, cacheDirectory);
     }
 
     /**
@@ -181,7 +269,16 @@ public final class WasmModuleOptions {
         if (fuelLimit <= 0) {
             throw new IllegalArgumentException("fuelLimit must be positive, got " + fuelLimit);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
+    }
+
+    /**
+     * Returns a copy with fuel metering disabled. Timeouts, cancellation and resource
+     * limits still apply. Set a timeout if the guest must have a wall-clock bound.
+     */
+    public WasmModuleOptions withUnlimitedFuel() {
+        return new WasmModuleOptions(0, memoryLimitBytes, timeoutMillis, maxModuleBytes,
+                hostFunctions, wasiOptions, cacheDirectory);
     }
 
     /**
@@ -200,7 +297,7 @@ public final class WasmModuleOptions {
             throw new IllegalArgumentException("memoryLimitBytes must be between 1 and "
                     + MAX_MEMORY_LIMIT_BYTES + ", got " + memoryLimitBytes);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
     }
 
     /**
@@ -242,7 +339,7 @@ public final class WasmModuleOptions {
         if (timeoutMillis < 0) {
             throw new IllegalArgumentException("timeoutMillis must not be negative, got " + timeoutMillis);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
     }
 
     /**
@@ -260,7 +357,7 @@ public final class WasmModuleOptions {
         if (maxModuleBytes <= 0) {
             throw new IllegalArgumentException("maxModuleBytes must be positive, got " + maxModuleBytes);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
     }
 
     /**
@@ -276,7 +373,7 @@ public final class WasmModuleOptions {
         updated.addAll(hostFunctions);
         updated.add(binding);
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, List.copyOf(updated), wasiOptions);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, List.copyOf(updated), wasiOptions, cacheDirectory);
     }
 
     /**
@@ -291,6 +388,19 @@ public final class WasmModuleOptions {
      */
     public WasmModuleOptions withHostFunction(String module, String name, WasmHostFunction function) {
         return withHostFunction(HostFunctionBinding.of(module, name, function));
+    }
+
+    /**
+     * Returns a copy of these options with one more dynamic-signature host function
+     * (0 to 8 parameters, 0 to 4 return values).
+     */
+    public WasmModuleOptions withDynamicHostFunction(
+            String module,
+            String name,
+            List<WasmValType> params,
+            List<WasmValType> results,
+            WasmDynamicHostFunction function) {
+        return withHostFunction(HostFunctionBinding.ofDynamic(module, name, params, results, function));
     }
 
     /**
@@ -364,6 +474,7 @@ public final class WasmModuleOptions {
                 + ", timeoutMillis=" + timeoutMillis
                 + ", maxModuleBytes=" + maxModuleBytes
                 + ", hostFunctions=" + hostFunctions
-                + ", wasiOptions=" + wasiOptions + "]";
+                + ", wasiOptions=" + wasiOptions
+                + ", cacheDirectory=" + cacheDirectory + "]";
     }
 }

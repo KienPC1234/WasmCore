@@ -2,6 +2,18 @@ package dev.wasmcore.internal;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -168,5 +180,35 @@ class NativeLoaderTest {
         NativeLoader.ensureLoaded();
         NativeLoader.ensureLoaded();
         assertTrue(NativeLoader.isLoaded());
+    }
+
+    @Test
+    void concurrentExtractionReusesContentHashedTargetWithoutConflicts() throws Exception {
+        byte[] fakeLib = "wasmcore-concurrent-extraction-test-payload".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        NativeLoader.NativeTarget target = NativeLoader.resolveTarget("Windows 11", "amd64");
+        String expectedResource = target.resourcePath().substring(1);
+        ClassLoader loader = new ClassLoader(null) {
+            @Override
+            public InputStream getResourceAsStream(String name) {
+                return expectedResource.equals(name) ? new ByteArrayInputStream(fakeLib) : null;
+            }
+        };
+
+        List<Callable<Path>> tasks = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            tasks.add(() -> NativeLoader.extract(target, loader));
+        }
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(8)) {
+            List<Future<Path>> futures = pool.invokeAll(tasks);
+            Path first = futures.get(0).get();
+            assertTrue(Files.isRegularFile(first));
+            assertArrayEquals(fakeLib, Files.readAllBytes(first));
+            for (Future<Path> future : futures) {
+                assertEquals(first, future.get(), "concurrent extractions should reuse the hashed target");
+            }
+            Files.deleteIfExists(first);
+            Files.deleteIfExists(first.getParent());
+        }
     }
 }

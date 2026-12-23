@@ -1,6 +1,7 @@
 package dev.wasmcore.internal;
 
 import dev.wasmcore.HostFunctionBinding;
+import dev.wasmcore.WasmValType;
 
 import java.util.List;
 import java.util.Objects;
@@ -11,19 +12,29 @@ import java.util.Objects;
  */
 public final class HostBindings {
 
-    private static final HostBindings EMPTY =
-            new HostBindings(new String[0], new String[0], new int[0], new Object[0]);
+    private static final HostBindings EMPTY = new HostBindings(
+            new String[0], new String[0], new int[0], new Object[0], new String[0], new String[0]);
 
     private final String[] modules;
     private final String[] names;
     private final int[] kinds;
     private final Object[] callbacks;
+    private final String[] paramSignatures;
+    private final String[] resultSignatures;
 
-    private HostBindings(String[] modules, String[] names, int[] kinds, Object[] callbacks) {
+    private HostBindings(
+            String[] modules,
+            String[] names,
+            int[] kinds,
+            Object[] callbacks,
+            String[] paramSignatures,
+            String[] resultSignatures) {
         this.modules = modules;
         this.names = names;
         this.kinds = kinds;
         this.callbacks = callbacks;
+        this.paramSignatures = paramSignatures;
+        this.resultSignatures = resultSignatures;
     }
 
     /**
@@ -36,8 +47,7 @@ public final class HostBindings {
     }
 
     /**
-     * Flattens a list of bindings into parallel {@code modules}, {@code names},
-     * {@code kinds} and {@code callbacks} arrays.
+     * Flattens a list of bindings into parallel arrays expected by {@link NativeBindings}.
      *
      * @param bindings bindings to flatten
      * @return flattened bindings
@@ -53,6 +63,8 @@ public final class HostBindings {
         String[] names = new String[size];
         int[] kinds = new int[size];
         Object[] callbacks = new Object[size];
+        String[] paramSignatures = new String[size];
+        String[] resultSignatures = new String[size];
         for (int i = 0; i < size; i++) {
             HostFunctionBinding binding =
                     Objects.requireNonNull(bindings.get(i), "bindings[" + i + "]");
@@ -60,8 +72,10 @@ public final class HostBindings {
             names[i] = binding.name();
             kinds[i] = wireCode(binding.kind());
             callbacks[i] = binding.function();
+            paramSignatures[i] = encodeSignature(binding.paramTypes());
+            resultSignatures[i] = encodeSignature(binding.resultTypes());
         }
-        return new HostBindings(modules, names, kinds, callbacks);
+        return new HostBindings(modules, names, kinds, callbacks, paramSignatures, resultSignatures);
     }
 
     /** Wire codes shared with `HostFunctionKind::from_wire` in the Rust runtime. */
@@ -72,7 +86,25 @@ public final class HostBindings {
             case DOUBLE2_DOUBLE -> 2;
             case INT2_VOID -> 3;
             case INT2_INT_WITH_MEMORY -> 4;
+            case DYNAMIC -> 5;
         };
+    }
+
+    /** Compact type encoding shared with `decode_val_types` in the Rust runtime. */
+    private static String encodeSignature(List<WasmValType> types) {
+        if (types.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(types.size());
+        for (WasmValType type : types) {
+            sb.append(switch (type) {
+                case I32 -> 'i';
+                case I64 -> 'l';
+                case F32 -> 'f';
+                case F64 -> 'd';
+            });
+        }
+        return sb.toString();
     }
 
     /** Import module names, one per binding. */
@@ -93,5 +125,15 @@ public final class HostBindings {
     /** Java callback objects, one per binding. */
     public Object[] callbacks() {
         return callbacks;
+    }
+
+    /** Encoded parameter signatures for dynamic bindings (empty string for fixed-arity). */
+    public String[] paramSignatures() {
+        return paramSignatures;
+    }
+
+    /** Encoded result signatures for dynamic bindings (empty string for fixed-arity). */
+    public String[] resultSignatures() {
+        return resultSignatures;
     }
 }

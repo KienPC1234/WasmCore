@@ -5,6 +5,7 @@ import dev.wasmcore.internal.NativeBindings;
 import dev.wasmcore.internal.NativeLoader;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
@@ -163,6 +164,8 @@ public final class WasmCore {
                 bindings.names(),
                 bindings.kinds(),
                 bindings.callbacks(),
+                bindings.paramSignatures(),
+                bindings.resultSignatures(),
                 wasi != null,
                 wasiArgs,
                 wasiEnvKeys,
@@ -170,7 +173,10 @@ public final class WasmCore {
                 wasi != null && wasi.captureOutput(),
                 wasi == null ? 0 : wasi.maxOutputBytes(),
                 wasi != null && wasi.allowClock(),
-                wasi != null && wasi.allowRandom());
+                wasi != null && wasi.allowRandom(),
+                wasi == null ? null : wasi.onStdout().orElse(null),
+                wasi == null ? null : wasi.onStderr().orElse(null),
+                options.cacheDirectory().map(Path::toString).orElse(null));
         return new WasmModule(wasmPath, handle, options);
     }
 
@@ -254,8 +260,128 @@ public final class WasmCore {
 
     private static CompiledModule compileModuleInternal(byte[] wasmBytes, WasmModuleOptions options) {
         NativeLoader.ensureLoaded();
-        long compiledHandle = NativeBindings.compile(wasmBytes, options.maxModuleBytes());
+        long compiledHandle = NativeBindings.compile(
+                wasmBytes,
+                options.maxModuleBytes(),
+                options.cacheDirectory().map(Path::toString).orElse(null));
         return new CompiledModule(compiledHandle);
+    }
+
+    // ------------------------------------------------------------------
+    // loadResource / compileResource: zero-boilerplate classpath loading
+    // ------------------------------------------------------------------
+
+    /**
+     * Loads and instantiates a WebAssembly module bundled on the classpath with default
+     * options.
+     *
+     * @param loader       class loader owning the resource
+     * @param resourcePath resource path (with or without a leading {@code '/'})
+     * @return a loaded module; the caller owns it and must {@link WasmModule#close() close} it
+     * @throws WasmLoadException    if the resource is missing, unreadable, invalid, or cannot be instantiated
+     * @throws NullPointerException if {@code loader} or {@code resourcePath} is {@code null}
+     */
+    public static WasmModule loadResource(ClassLoader loader, String resourcePath) {
+        return loadResource(loader, resourcePath, WasmModuleOptions.defaults());
+    }
+
+    /**
+     * Loads and instantiates a WebAssembly module bundled on the classpath with explicit
+     * options.
+     *
+     * @param loader       class loader owning the resource
+     * @param resourcePath resource path (with or without a leading {@code '/'})
+     * @param options      per-module limits and host-function bindings
+     * @return a loaded module; the caller owns it and must {@link WasmModule#close() close} it
+     * @throws WasmLoadException    if the resource is missing, unreadable, invalid, or cannot be instantiated
+     * @throws NullPointerException if any argument is {@code null}
+     */
+    public static WasmModule loadResource(
+            ClassLoader loader,
+            String resourcePath,
+            WasmModuleOptions options) {
+        Objects.requireNonNull(loader, "loader");
+        Objects.requireNonNull(resourcePath, "resourcePath");
+        Objects.requireNonNull(options, "options");
+        return loadModuleInternal(null, readResourceBytes(loader, resourcePath), options);
+    }
+
+    /**
+     * Compiles a WebAssembly module bundled on the classpath once so multiple independent
+     * instances can be created from it via {@link CompiledModule#newInstance()}.
+     *
+     * @param loader       class loader owning the resource
+     * @param resourcePath resource path (with or without a leading {@code '/'})
+     * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
+     * @throws WasmLoadException    if the resource is missing, unreadable, oversized, or invalid
+     * @throws NullPointerException if {@code loader} or {@code resourcePath} is {@code null}
+     */
+    public static CompiledModule compileResource(ClassLoader loader, String resourcePath) {
+        return compileResource(loader, resourcePath, WasmModuleOptions.defaults());
+    }
+
+    /**
+     * Compiles a WebAssembly module bundled on the classpath once. Only
+     * {@link WasmModuleOptions#maxModuleBytes()} and
+     * {@link WasmModuleOptions#cacheDirectory()} are used for the compile step.
+     *
+     * @param loader       class loader owning the resource
+     * @param resourcePath resource path (with or without a leading {@code '/'})
+     * @param options      options controlling size limit and optional AOT cache directory
+     * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
+     * @throws WasmLoadException    if the resource is missing, unreadable, oversized, or invalid
+     * @throws NullPointerException if any argument is {@code null}
+     */
+    public static CompiledModule compileResource(
+            ClassLoader loader,
+            String resourcePath,
+            WasmModuleOptions options) {
+        Objects.requireNonNull(loader, "loader");
+        Objects.requireNonNull(resourcePath, "resourcePath");
+        Objects.requireNonNull(options, "options");
+        return compileModuleInternal(readResourceBytes(loader, resourcePath), options);
+    }
+
+    /**
+     * Ensures the native runtime is loaded and returns a snapshot of its version,
+     * detected platform, embedded Wasmtime version, and extracted native library path.
+     *
+     * @return immutable runtime diagnostics suitable for startup or crash logs
+     */
+    public static WasmRuntimeInfo runtimeInfo() {
+        NativeLoader.ensureLoaded();
+        String version = WasmCore.class.getPackage().getImplementationVersion();
+        if (version == null || version.isBlank()) {
+            version = "dev";
+        }
+        String wasmtimeVersion = NativeBindings.wasmtimeVersion();
+        if (wasmtimeVersion == null || wasmtimeVersion.isBlank()) {
+            wasmtimeVersion = "unknown";
+        }
+        return new WasmRuntimeInfo(
+                version,
+                NativeLoader.loadedOs(),
+                NativeLoader.loadedArch(),
+                wasmtimeVersion,
+                NativeLoader.loadedLibraryPath());
+    }
+
+    /**
+     * Reads all bytes of a classpath resource, translating missing resources and I/O
+     * failures into {@link WasmLoadException}.
+     */
+    static byte[] readResourceBytes(ClassLoader loader, String resourcePath) {
+        String normalized = resourcePath.startsWith("/") ? resourcePath.substring(1) : resourcePath;
+        try (InputStream in = loader.getResourceAsStream(normalized)) {
+            if (in == null) {
+                throw new WasmLoadException(
+                        "WebAssembly resource not found on classpath: " + resourcePath);
+            }
+            return in.readAllBytes();
+        } catch (IOException e) {
+            throw new WasmLoadException(
+                    "Failed to read WebAssembly resource: " + resourcePath, e);
+        }
     }
 
     /**

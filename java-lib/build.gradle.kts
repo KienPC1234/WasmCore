@@ -16,17 +16,44 @@ buildscript {
     dependencies {
         // Real TOML parser used by verifyJar to validate META-INF/mods.toml and
         // META-INF/neoforge.mods.toml straight out of the packaged JAR.
-        classpath("org.tomlj:tomlj:1.1.1")
+        classpath("org.tomlj:tomlj:2.2.0")
     }
 }
 
 plugins {
     `java-library`
+    `maven-publish`
 }
 
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(21)
+    }
+    withSourcesJar()
+    withJavadocJar()
+}
+
+tasks.named<Javadoc>("javadoc") {
+    options.encoding = "UTF-8"
+    (options as StandardJavadocDocletOptions).addStringOption("Xdoclint:none", "-quiet")
+}
+
+publishing {
+    publications {
+        register<MavenPublication>("mavenJava") {
+            artifactId = "wasmcore"
+            from(components["java"])
+            pom {
+                name.set("WasmCore")
+                description.set("Shared WebAssembly (Wasmtime) runtime library mod for Minecraft.")
+                licenses {
+                    license {
+                        name.set("MIT License")
+                        url.set("https://opensource.org/licenses/MIT")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -35,8 +62,8 @@ repositories {
 }
 
 dependencies {
-    // WasmCore is a pure library: the only dependencies are test-only JUnit 5 artifacts.
-    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    // WasmCore is a pure library: the only dependencies are test-only JUnit 6 artifacts.
+    testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
@@ -116,6 +143,7 @@ val rustRuntimeDir = rootProject.layout.projectDirectory.dir("rust-runtime")
 val nativesResourcesDir = layout.projectDirectory.dir("src/main/resources/natives")
 val exampleWasmDir = rootProject.layout.projectDirectory.dir("example-wasm")
 val exampleWasiDir = rootProject.layout.projectDirectory.dir("example-wasi")
+val wasmcoreGuestDir = rootProject.layout.projectDirectory.dir("wasmcore-guest")
 
 // ---------------------------------------------------------------------------
 // Native runtime: local dev mode (default) builds cargo and copies the host library
@@ -130,7 +158,7 @@ if (!skipCargoBuild) {
     }
     val cargoReleaseBinary = rustRuntimeDir.file("target/$nativeProfile/$hostNativeLibName")
 
-    val cargoBuildNative by tasks.registering(Exec::class) {
+    val cargoBuildNative = tasks.register<Exec>("cargoBuildNative") {
         group = "build"
         description = "Compiles the WasmCore Rust runtime for $hostPlatform with `cargo build --profile $nativeProfile`."
         workingDir(rustRuntimeDir.asFile)
@@ -141,7 +169,7 @@ if (!skipCargoBuild) {
         outputs.file(cargoReleaseBinary)
     }
 
-    val copyNativeLibrary by tasks.registering(Copy::class) {
+    val copyNativeLibrary = tasks.register<Copy>("copyNativeLibrary") {
         group = "build"
         description = "Copies the compiled native runtime into java-lib/src/main/resources/natives/$hostPlatform/."
         dependsOn(cargoBuildNative)
@@ -206,17 +234,19 @@ val exampleWasmV1 = exampleWasmDir.file("target/wasm32-unknown-unknown/release/w
 val exampleWasmV2 = exampleWasmDir.file("target-v2/wasm32-unknown-unknown/release/wasmcore_example.wasm")
 val exampleWasi = exampleWasiDir.file("target/wasm32-wasip1/release/wasmcore-example-wasi.wasm")
 
-val buildExampleWasm by tasks.registering(Exec::class) {
+val buildExampleWasm = tasks.register<Exec>("buildExampleWasm") {
     group = "verification"
     description = "Builds example-wasm (default v1 variant) for wasm32-unknown-unknown."
     workingDir(exampleWasmDir.asFile)
     commandLine("cargo", "build", "--release", "--target", "wasm32-unknown-unknown")
     inputs.files(exampleWasmDir.file("Cargo.toml"), exampleWasmDir.file("Cargo.lock"))
     inputs.dir(exampleWasmDir.dir("src"))
+    inputs.files(wasmcoreGuestDir.file("Cargo.toml"))
+    inputs.dir(wasmcoreGuestDir.dir("src"))
     outputs.file(exampleWasmV1)
 }
 
-val buildExampleWasmV2 by tasks.registering(Exec::class) {
+val buildExampleWasmV2 = tasks.register<Exec>("buildExampleWasmV2") {
     group = "verification"
     description = "Builds example-wasm (v2 variant) for wasm32-unknown-unknown into example-wasm/target-v2/."
     workingDir(exampleWasmDir.asFile)
@@ -226,10 +256,12 @@ val buildExampleWasmV2 by tasks.registering(Exec::class) {
     )
     inputs.files(exampleWasmDir.file("Cargo.toml"), exampleWasmDir.file("Cargo.lock"))
     inputs.dir(exampleWasmDir.dir("src"))
+    inputs.files(wasmcoreGuestDir.file("Cargo.toml"))
+    inputs.dir(wasmcoreGuestDir.dir("src"))
     outputs.file(exampleWasmV2)
 }
 
-val buildExampleWasi by tasks.registering(Exec::class) {
+val buildExampleWasi = tasks.register<Exec>("buildExampleWasi") {
     group = "verification"
     description = "Builds example-wasi for wasm32-wasip1."
     workingDir(exampleWasiDir.asFile)
@@ -268,7 +300,7 @@ tasks.named<Test>("test") {
 // verifyJar: inspect the packaged JAR (wired into `check`, so `./gradlew build` runs it)
 // ---------------------------------------------------------------------------
 
-val verifyJar by tasks.registering {
+val verifyJar = tasks.register("verifyJar") {
     group = "verification"
     description = "Inspects the built JAR: loader metadata (version-expanded, valid), manifest entries and native layout."
     dependsOn(jarTask)
@@ -372,7 +404,7 @@ val verifyJar by tasks.registering {
                 check(mods != null && mods.size() == 1) {
                     "$name: expected exactly one [[mods]] entry, found ${mods?.size() ?: 0}"
                 }
-                val mod = mods!!.getTable(0) ?: throw IllegalStateException("$name: [[mods]] entry is not a table")
+                val mod = mods.getTable(0) ?: throw IllegalStateException("$name: [[mods]] entry is not a table")
                 check(mod.getString("modId") == "wasmcore") {
                     "$name: modId must be 'wasmcore', was '${mod.getString("modId")}'"
                 }

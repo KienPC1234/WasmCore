@@ -28,7 +28,7 @@ public final class NativeBindings {
      * returning its handle ({@code 0} on failure).
      *
      * @param wasmBytes        the WebAssembly binary (or WAT text)
-     * @param fuelLimit        positive per-call fuel budget
+     * @param fuelLimit        per-call fuel budget, or zero for unlimited fuel
      * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
      * @param memoryLimitBytes linear-memory limit in bytes
      * @param maxModuleBytes   maximum accepted module size in bytes
@@ -48,6 +48,8 @@ public final class NativeBindings {
             String[] hostNames,
             int[] hostKinds,
             Object[] hostCallbacks,
+            String[] hostParamSigs,
+            String[] hostResultSigs,
             boolean wasiEnabled,
             String[] wasiArgs,
             String[] wasiEnvKeys,
@@ -55,7 +57,10 @@ public final class NativeBindings {
             boolean wasiCaptureOutput,
             int wasiMaxOutputBytes,
             boolean wasiAllowClock,
-            boolean wasiAllowRandom);
+            boolean wasiAllowRandom,
+            Object wasiOnStdout,
+            Object wasiOnStderr,
+            String cacheDir);
 
     /**
      * Compiles {@code wasmBytes} and atomically swaps it into the slot behind
@@ -64,7 +69,7 @@ public final class NativeBindings {
      *
      * @param handle           an existing module handle
      * @param wasmBytes        the replacement WebAssembly binary (or WAT text)
-     * @param fuelLimit        positive per-call fuel budget
+     * @param fuelLimit        per-call fuel budget, or zero for unlimited fuel
      * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
      * @param memoryLimitBytes linear-memory limit in bytes
      * @param maxModuleBytes   maximum accepted module size in bytes
@@ -86,6 +91,8 @@ public final class NativeBindings {
             String[] hostNames,
             int[] hostKinds,
             Object[] hostCallbacks,
+            String[] hostParamSigs,
+            String[] hostResultSigs,
             boolean wasiEnabled,
             String[] wasiArgs,
             String[] wasiEnvKeys,
@@ -93,7 +100,10 @@ public final class NativeBindings {
             boolean wasiCaptureOutput,
             int wasiMaxOutputBytes,
             boolean wasiAllowClock,
-            boolean wasiAllowRandom);
+            boolean wasiAllowRandom,
+            Object wasiOnStdout,
+            Object wasiOnStderr,
+            String cacheDir);
 
     /**
      * Compiles a module without instantiating it and returns a compiled-module handle
@@ -101,15 +111,16 @@ public final class NativeBindings {
      *
      * @param wasmBytes      the WebAssembly binary (or WAT text)
      * @param maxModuleBytes maximum accepted module size in bytes
+     * @param cacheDir       optional disk AOT cache directory (nullable)
      * @return a positive compiled-module handle, or {@code 0} if an exception was thrown
      */
-    public static native long compile(byte[] wasmBytes, long maxModuleBytes);
+    public static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir);
 
     /**
      * Instantiates a fresh, independent module from a compiled-module handle.
      *
-     * @param compiledHandle   handle returned by {@link #compile(byte[], long)}
-     * @param fuelLimit        positive per-call fuel budget
+     * @param compiledHandle   handle returned by {@link #compile(byte[], long, String)}
+     * @param fuelLimit        per-call fuel budget, or zero for unlimited fuel
      * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
      * @param memoryLimitBytes linear-memory limit in bytes
      * @param hostModules      import module names
@@ -127,6 +138,8 @@ public final class NativeBindings {
             String[] hostNames,
             int[] hostKinds,
             Object[] hostCallbacks,
+            String[] hostParamSigs,
+            String[] hostResultSigs,
             boolean wasiEnabled,
             String[] wasiArgs,
             String[] wasiEnvKeys,
@@ -134,7 +147,17 @@ public final class NativeBindings {
             boolean wasiCaptureOutput,
             int wasiMaxOutputBytes,
             boolean wasiAllowClock,
-            boolean wasiAllowRandom);
+            boolean wasiAllowRandom,
+            Object wasiOnStdout,
+            Object wasiOnStderr);
+
+    /**
+     * Returns the fuel consumed by the most recent guest call on {@code handle}.
+     *
+     * @param handle the module handle
+     * @return consumed fuel units ({@code 0} before the first call)
+     */
+    public static native long lastConsumedFuel(long handle);
 
     /**
      * Drains and returns captured WASI stdout bytes for {@code handle}.
@@ -155,7 +178,7 @@ public final class NativeBindings {
     /**
      * Releases a compiled-module handle. Instances already created from it keep working.
      *
-     * @param compiledHandle handle returned by {@link #compile(byte[], long)}
+     * @param compiledHandle handle returned by {@link #compile(byte[], long, String)}
      */
     public static native void releaseCompiled(long compiledHandle);
 
@@ -274,6 +297,34 @@ public final class NativeBindings {
      * @return the function result, or {@code 0.0} if an exception was thrown
      */
     public static native double callDouble(long handle, String funcName, double a, double b);
+
+    public static native long resolveFunction(long handle, String funcName);
+
+    public static native void callVoidById(long handle, long id);
+
+    public static native int callInt0ById(long handle, long id);
+
+    public static native int callInt1ById(long handle, long id, int a);
+
+    public static native int callIntById(long handle, long id, int a, int b);
+
+    public static native long callLong0ById(long handle, long id);
+
+    public static native long callLong1ById(long handle, long id, long a);
+
+    public static native long callLongById(long handle, long id, long a, long b);
+
+    public static native double callDouble0ById(long handle, long id);
+
+    public static native double callDouble1ById(long handle, long id, double a);
+
+    public static native double callDoubleById(long handle, long id, double a, double b);
+
+    public static native byte[] callBytesById(long handle, long id, byte[] input);
+
+    public static native int callBytesDirectById(
+            long handle, long id, ByteBuffer input, int inputOffset, int inputLength,
+            ByteBuffer output, int outputOffset, int outputLength);
 
     /**
      * Dynamically calls an exported function with any combination of {@code i32},
@@ -411,4 +462,11 @@ public final class NativeBindings {
      * @return memory size in bytes, or {@code 0} if an exception was thrown
      */
     public static native long hostMemorySize();
+
+    /**
+     * Returns the embedded Wasmtime crate version string compiled into the native runtime.
+     *
+     * @return Wasmtime version string, or {@code null} on error
+     */
+    public static native String wasmtimeVersion();
 }

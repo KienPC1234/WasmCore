@@ -1,0 +1,10 @@
+[package]
+name = "wasmcore-guest"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight helper crate for Rust WebAssembly guests targeting WasmCore."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["rlib"]

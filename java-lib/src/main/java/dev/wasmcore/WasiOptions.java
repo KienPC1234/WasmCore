@@ -6,6 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Consumer;
 
 /**
  * Immutable configuration for the minimal, sandboxed WASI Preview 1
@@ -43,7 +45,9 @@ public final class WasiOptions {
             false,
             DEFAULT_MAX_OUTPUT_BYTES,
             true,
-            true);
+            true,
+            null,
+            null);
 
     private final List<String> args;
     private final Map<String, String> env;
@@ -51,6 +55,8 @@ public final class WasiOptions {
     private final int maxOutputBytes;
     private final boolean allowClock;
     private final boolean allowRandom;
+    private final Consumer<String> onStdout;
+    private final Consumer<String> onStderr;
 
     private WasiOptions(
             List<String> args,
@@ -58,13 +64,17 @@ public final class WasiOptions {
             boolean captureOutput,
             int maxOutputBytes,
             boolean allowClock,
-            boolean allowRandom) {
+            boolean allowRandom,
+            Consumer<String> onStdout,
+            Consumer<String> onStderr) {
         this.args = args;
         this.env = env;
         this.captureOutput = captureOutput;
         this.maxOutputBytes = maxOutputBytes;
         this.allowClock = allowClock;
         this.allowRandom = allowRandom;
+        this.onStdout = onStdout;
+        this.onStderr = onStderr;
     }
 
     /**
@@ -108,6 +118,16 @@ public final class WasiOptions {
         return allowRandom;
     }
 
+    /** Returns the optional streaming callback invoked on WASI stdout writes. */
+    public Optional<Consumer<String>> onStdout() {
+        return Optional.ofNullable(onStdout);
+    }
+
+    /** Returns the optional streaming callback invoked on WASI stderr writes. */
+    public Optional<Consumer<String>> onStderr() {
+        return Optional.ofNullable(onStderr);
+    }
+
     /**
      * Returns a copy with command-line arguments replaced by {@code args}.
      *
@@ -120,7 +140,7 @@ public final class WasiOptions {
             copy.add(Objects.requireNonNull(arg, "arg element"));
         }
         return new WasiOptions(
-                List.copyOf(copy), env, captureOutput, maxOutputBytes, allowClock, allowRandom);
+                List.copyOf(copy), env, captureOutput, maxOutputBytes, allowClock, allowRandom, onStdout, onStderr);
     }
 
     /**
@@ -134,7 +154,7 @@ public final class WasiOptions {
         copy.addAll(args);
         copy.add(arg);
         return new WasiOptions(
-                List.copyOf(copy), env, captureOutput, maxOutputBytes, allowClock, allowRandom);
+                List.copyOf(copy), env, captureOutput, maxOutputBytes, allowClock, allowRandom, onStdout, onStderr);
     }
 
     /**
@@ -158,7 +178,9 @@ public final class WasiOptions {
                 captureOutput,
                 maxOutputBytes,
                 allowClock,
-                allowRandom);
+                allowRandom,
+                onStdout,
+                onStderr);
     }
 
     /**
@@ -179,7 +201,9 @@ public final class WasiOptions {
                 captureOutput,
                 maxOutputBytes,
                 allowClock,
-                allowRandom);
+                allowRandom,
+                onStdout,
+                onStderr);
     }
 
     /**
@@ -188,13 +212,12 @@ public final class WasiOptions {
      * {@link WasmModule#drainStderr()}) or silently discarded.
      */
     public WasiOptions withCaptureOutput(boolean captureOutput) {
-        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom);
+        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom, onStdout, onStderr);
     }
 
     /**
-     * Sets the maximum number of bytes retained for each of stdout and stderr when output
-     * capture is enabled. Excess bytes are silently discarded while still succeeding for
-     * the guest.
+     * Sets the maximum number of bytes retained/streamed for each of stdout and stderr.
+     * Excess bytes are silently discarded while still succeeding for the guest.
      *
      * @throws IllegalArgumentException if {@code maxOutputBytes} is negative
      */
@@ -203,17 +226,37 @@ public final class WasiOptions {
             throw new IllegalArgumentException(
                     "maxOutputBytes must not be negative, got " + maxOutputBytes);
         }
-        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom);
+        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom, onStdout, onStderr);
     }
 
     /** Controls whether {@code clock_time_get} and {@code clock_res_get} are enabled. */
     public WasiOptions withAllowClock(boolean allowClock) {
-        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom);
+        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom, onStdout, onStderr);
     }
 
     /** Controls whether {@code random_get} is enabled. */
     public WasiOptions withAllowRandom(boolean allowRandom) {
-        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom);
+        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom, onStdout, onStderr);
+    }
+
+    /**
+     * Registers a streaming callback invoked when the guest writes to stdout ({@code fd 1}).
+     * Total bytes forwarded are capped at {@link #maxOutputBytes()}. Exceptions thrown by
+     * the callback are caught and logged without crashing the JVM.
+     */
+    public WasiOptions onStdout(Consumer<String> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom, callback, onStderr);
+    }
+
+    /**
+     * Registers a streaming callback invoked when the guest writes to stderr ({@code fd 2}).
+     * Total bytes forwarded are capped at {@link #maxOutputBytes()}. Exceptions thrown by
+     * the callback are caught and logged without crashing the JVM.
+     */
+    public WasiOptions onStderr(Consumer<String> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return new WasiOptions(args, env, captureOutput, maxOutputBytes, allowClock, allowRandom, onStdout, callback);
     }
 
     private static void validateEnvKey(String key) {

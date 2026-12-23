@@ -6,9 +6,8 @@
 //!
 //! # Design
 //!
-//! * One [`Engine`] is shared by every loaded module (a global [`OnceLock`]). It is
-//!   configured with `consume_fuel(true)` (bounded executed instructions) and
-//!   `epoch_interruption(true)` (wall-clock deadlines and cooperative cancellation).
+//! * Two shared engines support fuel-metered and unlimited execution. Both enable epoch
+//!   interruption for wall-clock deadlines and cooperative cancellation.
 //! * Active modules live in a global `RwLock<HashMap<i64, Arc<InstanceSlot>>>`. The map
 //!   lock is only held to look a handle up; calls clone the `Arc` and then lock the
 //!   instance mutex, so a long-running call on one module never blocks `load`, `unload`
@@ -20,7 +19,7 @@
 //! * **Resource limits**: every store has a [`StoreLimits`] limiter capping linear memory
 //!   at the per-module budget plus fixed table/instance counts, so a guest cannot grow
 //!   memory until the JVM runs out of memory.
-//! * **Timeout and cancellation**: a single background ticker increments the engine epoch
+//! * **Timeout and cancellation**: a single background ticker increments both engine epochs
 //!   every [`EPOCH_TICK`]. Each store's epoch deadline callback re-arms itself every tick
 //!   and interrupts the guest once its wall-clock deadline has passed or its cancellation
 //!   flag was set from another thread.
@@ -73,18 +72,24 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use jni::objects::{
-    GlobalRef, JByteArray, JByteBuffer, JClass, JIntArray, JObject, JObjectArray, JString, JThrowable,
-    JValue,
+    JByteArray, JByteBuffer, JClass, JIntArray, JObject, JObjectArray, JString, JThrowable,
 };
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jbyteArray, jdouble, jint, jlong, jobjectArray, jsize};
-use jni::{JNIEnv, JavaVM};
+use jni::refs::{Global, IntoAuto, Reference};
+use jni::{Env, EnvUnowned, JValue, JValueOwned, JavaVM};
 use wasmtime::{
-    Caller, Config, Engine, ExternType, FuncType, Instance, Linker, Memory, Module, Store,
-    StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline, Val, ValType,
+    Caller, Config, Engine, ExternType, FuncType, Instance, Linker, Memory, Module, OptLevel, Store,
+    StoreLimits, StoreLimitsBuilder, Trap, TypedFunc, UpdateDeadline, Val, ValType,
 };
 
+mod cache;
+mod jni_metadata;
 mod wasi;
 
+use std::path::Path;
+
+use crate::cache::compile_with_optional_cache;
+use crate::jni_metadata::{JNI, Metadata, metadata};
 use crate::wasi::{ProcExit, WasiConfig, WasiState, register_wasi_preview1};
 
 // ---------------------------------------------------------------------------
@@ -130,27 +135,26 @@ const INVALID_HANDLE: i64 = 0;
 // Global state
 // ---------------------------------------------------------------------------
 
-/// The single Wasmtime engine shared by all modules.
-static ENGINE: OnceLock<Engine> = OnceLock::new();
+/// Shared engines for metered and unlimited execution.
+static STANDARD_ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+static FAST_ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
 
 /// Guards that the epoch ticker thread is spawned at most once.
-static EPOCH_TICKER: OnceLock<()> = OnceLock::new();
+static EPOCH_TICKER: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// Handle table: `handle -> Arc<InstanceSlot>`.
 static INSTANCES: OnceLock<RwLock<HashMap<i64, Arc<InstanceSlot>>>> = OnceLock::new();
 
-/// Compiled-module table: `compiled handle -> Arc<Module>` (from `WasmCore.compileModule`).
+/// Compiled-module table: `compiled handle -> Arc<CompiledEntry>` (from `WasmCore.compileModule`).
 /// A `wasmtime::Module` is thread-safe and can instantiate any number of independent
 /// stores/instances without recompiling the wasm bytes.
-static COMPILED_MODULES: OnceLock<RwLock<HashMap<i64, Arc<Module>>>> = OnceLock::new();
+static COMPILED_MODULES: OnceLock<RwLock<HashMap<i64, Arc<CompiledEntry>>>> = OnceLock::new();
 
 /// Source of opaque module handles (shared by instances and compiled modules). Handles
 /// are never reused, so a stale handle can never accidentally address a newer module.
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
-/// The JVM the native library is loaded into. Captured on the first `load`/`reload` call
-/// and used by host-function closures to attach the calling thread and invoke Java.
-static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+type GlobalObject = Global<JObject<'static>>;
 
 // ---------------------------------------------------------------------------
 // Store state, limits, interruption and host failures
@@ -218,6 +222,8 @@ enum HostFunctionKind {
     Int2Void,
     /// `(WasmHostContext, i32, i32) -> i32` — `WasmHostFunctionWithMemory`.
     Int2IntWithMemory,
+    /// Dynamic signature (0..8 params, 0..4 results) — `WasmDynamicHostFunction`.
+    Dynamic,
 }
 
 impl HostFunctionKind {
@@ -229,6 +235,7 @@ impl HostFunctionKind {
             2 => Ok(Self::Double2Double),
             3 => Ok(Self::Int2Void),
             4 => Ok(Self::Int2IntWithMemory),
+            5 => Ok(Self::Dynamic),
             other => bail!("unknown host function kind: {other}"),
         }
     }
@@ -239,10 +246,35 @@ struct HostFunctionSpec {
     module: String,
     name: String,
     kind: HostFunctionKind,
-    callback: GlobalRef,
-    /// For [`HostFunctionKind::Int2IntWithMemory`]: the `WasmHostContext` object passed
+    callback: Arc<GlobalObject>,
+    /// For memory-aware and dynamic host functions: the `WasmHostContext` object passed
     /// to the Java callback as its first argument.
-    context: Option<GlobalRef>,
+    context: Option<Arc<GlobalObject>>,
+    /// For [`HostFunctionKind::Dynamic`]: declared parameter types.
+    param_types: Vec<ValType>,
+    /// For [`HostFunctionKind::Dynamic`]: declared result types.
+    result_types: Vec<ValType>,
+}
+
+const MAX_DYNAMIC_PARAMS: usize = 8;
+const MAX_DYNAMIC_RESULTS: usize = 4;
+
+fn decode_val_types(sig: &str, max_len: usize, label: &str) -> Result<Vec<ValType>> {
+    if sig.len() > max_len {
+        bail!("{label} supports at most {max_len} value types, got {}", sig.len());
+    }
+    let mut out = Vec::with_capacity(sig.len());
+    for ch in sig.chars() {
+        let ty = match ch {
+            'i' => ValType::I32,
+            'l' => ValType::I64,
+            'f' => ValType::F32,
+            'd' => ValType::F64,
+            other => bail!("unknown WasmValType code `{other}` in {label}"),
+        };
+        out.push(ty);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -298,39 +330,24 @@ fn with_host_memory_view<T>(body: impl FnOnce(&mut [u8]) -> Result<T>) -> Result
     })
 }
 
-fn host_read_memory_impl(offset: i32, length: i32) -> Result<Vec<u8>> {
+fn read_memory_region(memory: &[u8], offset: i32, length: i32) -> Result<&[u8]> {
     let length = usize::try_from(length)
         .map_err(|_| anyhow!("read length must not be negative, got {length}"))?;
     let start = offset as u32 as usize;
-    with_host_memory_view(|memory| {
-        let end = start
-            .checked_add(length)
-            .context("memory read range overflow")?;
-        let slice = memory.get(start..end).ok_or_else(|| {
-            anyhow!(
-                "memory range {start}..{end} is out of bounds (linear memory is {} bytes)",
-                memory.len()
-            )
-        })?;
-        Ok(slice.to_vec())
-    })
+    let end = start.checked_add(length).context("memory read range overflow")?;
+    memory.get(start..end).ok_or_else(|| anyhow!(
+        "memory range {start}..{end} is out of bounds (linear memory is {} bytes)",
+        memory.len()
+    ))
 }
 
-fn host_write_memory_impl(offset: i32, data: &[u8]) -> Result<()> {
+fn write_memory_region(memory: &mut [u8], offset: i32, length: usize) -> Result<&mut [u8]> {
     let start = offset as u32 as usize;
-    with_host_memory_view(|memory| {
-        let end = start
-            .checked_add(data.len())
-            .context("memory write range overflow")?;
-        let memory_len = memory.len();
-        let destination = memory.get_mut(start..end).ok_or_else(|| {
-            anyhow!(
-                "memory range {start}..{end} is out of bounds (linear memory is {memory_len} bytes)"
-            )
-        })?;
-        destination.copy_from_slice(data);
-        Ok(())
-    })
+    let end = start.checked_add(length).context("memory write range overflow")?;
+    let memory_len = memory.len();
+    memory.get_mut(start..end).ok_or_else(|| anyhow!(
+        "memory range {start}..{end} is out of bounds (linear memory is {memory_len} bytes)"
+    ))
 }
 
 fn host_memory_size_impl() -> Result<u64> {
@@ -441,6 +458,7 @@ fn describe_module(module: &Module) -> (Vec<ExternInfo>, Vec<ExternInfo>) {
 /// A handle-table slot: the instance mutex plus the cancellation flag shared with the
 /// instance's store. Kept behind an `Arc` so calls and `cancel` never hold the map lock.
 struct InstanceSlot {
+    metered: bool,
     instance: Mutex<WasmInstance>,
     cancel_flag: Arc<AtomicBool>,
 }
@@ -604,11 +622,42 @@ fn load_failure(message: impl Into<String>) -> anyhow::Error {
 // ---------------------------------------------------------------------------
 
 /// A compiled, instantiated and fuel-enabled WebAssembly module.
+struct ResolvedFunc {
+    name: String,
+    call: ResolvedCall,
+}
+
+enum ResolvedCall {
+    Void(TypedFunc<(), ()>),
+    Int0(TypedFunc<(), i32>),
+    Int1(TypedFunc<i32, i32>),
+    Int2(TypedFunc<(i32, i32), i32>),
+    Long0(TypedFunc<(), i64>),
+    Long1(TypedFunc<i64, i64>),
+    Long2(TypedFunc<(i64, i64), i64>),
+    Double0(TypedFunc<(), f64>),
+    Double1(TypedFunc<f64, f64>),
+    Double2(TypedFunc<(f64, f64), f64>),
+    Bytes(TypedFunc<(i32, i32), i64>),
+}
+
+#[derive(Clone, Copy)]
+enum FunctionTarget<'a> {
+    Name(&'a str),
+    Id(jlong),
+}
+
 struct WasmInstance {
     store: Store<StoreData>,
     instance: Instance,
+    generation: u32,
+    resolved: Vec<ResolvedFunc>,
+    memory: Option<Memory>,
+    allocator: Option<TypedFunc<i32, i32>>,
     /// Fuel budget refilled before each call (configured per module from Java).
     fuel_limit: u64,
+    /// Fuel consumed by the most recent guest call (`0` before the first call).
+    last_consumed_fuel: u64,
     /// Wall-clock timeout per call in milliseconds; `0` disables the timeout.
     timeout_ms: u64,
     /// Sorted export descriptions of the module (`hasExport`, `exports()`).
@@ -618,7 +667,59 @@ struct WasmInstance {
 }
 
 impl WasmInstance {
-    /// Resets fuel, deadline and (optionally) the cancellation flag before a call.
+    fn resolve_function(&mut self, name: String) -> Result<jlong> {
+        if let Some(index) = self.resolved.iter().position(|entry| entry.name == name) {
+            return Ok(self.function_id(index as u32));
+        }
+
+        let func = self
+            .instance
+            .get_func(&mut self.store, &name)
+            .with_context(|| format!("module does not export a function named {name:?}"))?;
+        let ty = func.ty(&self.store);
+        let params: Vec<_> = ty.params().collect();
+        let results: Vec<_> = ty.results().collect();
+        use ValType::{F64, I32, I64};
+        let call = match (params.as_slice(), results.as_slice()) {
+            ([], []) => ResolvedCall::Void(from_wasmtime(func.typed(&self.store))?),
+            ([], [I32]) => ResolvedCall::Int0(from_wasmtime(func.typed(&self.store))?),
+            ([I32], [I32]) => ResolvedCall::Int1(from_wasmtime(func.typed(&self.store))?),
+            ([I32, I32], [I32]) => ResolvedCall::Int2(from_wasmtime(func.typed(&self.store))?),
+            ([], [I64]) => ResolvedCall::Long0(from_wasmtime(func.typed(&self.store))?),
+            ([I64], [I64]) => ResolvedCall::Long1(from_wasmtime(func.typed(&self.store))?),
+            ([I64, I64], [I64]) => ResolvedCall::Long2(from_wasmtime(func.typed(&self.store))?),
+            ([], [F64]) => ResolvedCall::Double0(from_wasmtime(func.typed(&self.store))?),
+            ([F64], [F64]) => ResolvedCall::Double1(from_wasmtime(func.typed(&self.store))?),
+            ([F64, F64], [F64]) => ResolvedCall::Double2(from_wasmtime(func.typed(&self.store))?),
+            ([I32, I32], [I64]) => ResolvedCall::Bytes(from_wasmtime(func.typed(&self.store))?),
+            _ => bail!("unsupported resolved export signature for {name:?}: {}", describe_func_type(&ty)),
+        };
+        let index = u32::try_from(self.resolved.len()).context("too many resolved exports")?;
+        self.resolved.push(ResolvedFunc { name, call });
+        Ok(self.function_id(index))
+    }
+
+    fn function_id(&self, index: u32) -> jlong {
+        ((u64::from(self.generation) << 32) | u64::from(index)) as jlong
+    }
+
+    fn resolved_function(&self, id: jlong) -> Result<&ResolvedFunc> {
+        if (id as u64 >> 32) as u32 != self.generation {
+            bail!("stale resolved function: resolve the export again after hotReload()");
+        }
+        self.resolved
+            .get(id as u32 as usize)
+            .context("unknown resolved function slot")
+    }
+
+    /// Captures the fuel consumed by the guest call that just finished.
+    fn record_consumed_fuel(&mut self) {
+        if self.fuel_limit > 0 && let Ok(remaining) = self.store.get_fuel() {
+            self.last_consumed_fuel = self.fuel_limit.saturating_sub(remaining);
+        }
+    }
+
+    /// Resets the call's budget, deadline and (optionally) its cancellation flag.
     ///
     /// `reset_cancel` is `true` at the start of a host-to-guest call and `false` for
     /// the second phase of a byte-buffer call, so a cancel request issued while the
@@ -631,7 +732,7 @@ impl WasmInstance {
         };
         let data = self.store.data_mut();
         if reset_cancel {
-            data.cancel_flag.store(false, Ordering::SeqCst);
+            data.cancel_flag.store(false, Ordering::Relaxed);
         }
         data.deadline = timeout.map(|duration| Instant::now() + duration);
         data.interrupt_reason = None;
@@ -639,15 +740,16 @@ impl WasmInstance {
         // cancellation requests are honoured even though they are only evaluated while
         // the guest is running.
         self.store.set_epoch_deadline(1);
-        from_wasmtime(self.store.set_fuel(self.fuel_limit))
-            .context("failed to reset fuel for the next call")
+        if self.fuel_limit > 0 {
+            from_wasmtime(self.store.set_fuel(self.fuel_limit))
+                .context("failed to reset fuel for the next call")?;
+        }
+        Ok(())
     }
 
     /// Returns the module's exported linear memory named `memory`.
     fn memory(&mut self) -> Result<Memory> {
-        self.instance
-            .get_memory(&mut self.store, "memory")
-            .ok_or_else(|| anyhow!("module does not export a linear memory named `memory`"))
+        self.memory.context("module does not export a linear memory named `memory`")
     }
 
     /// Calls an exported function with signature `(i32, i32) -> i32`.
@@ -660,7 +762,9 @@ impl WasmInstance {
         .with_context(|| {
             format!("failed to resolve export `{func_name}` with signature (i32, i32) -> i32")
         })?;
-        match from_wasmtime(func.call(&mut self.store, (a, b))) {
+        let result = from_wasmtime(func.call(&mut self.store, (a, b)));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -674,7 +778,9 @@ impl WasmInstance {
                 .get_typed_func::<(), ()>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> ()"))?;
-        match from_wasmtime(func.call(&mut self.store, ())) {
+        let result = from_wasmtime(func.call(&mut self.store, ()));
+        self.record_consumed_fuel();
+        match result {
             Ok(()) => Ok(()),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -688,7 +794,9 @@ impl WasmInstance {
                 .get_typed_func::<(), i32>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> i32"))?;
-        match from_wasmtime(func.call(&mut self.store, ())) {
+        let result = from_wasmtime(func.call(&mut self.store, ()));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -702,7 +810,9 @@ impl WasmInstance {
                 .get_typed_func::<i32, i32>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature (i32) -> i32"))?;
-        match from_wasmtime(func.call(&mut self.store, a)) {
+        let result = from_wasmtime(func.call(&mut self.store, a));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -716,7 +826,9 @@ impl WasmInstance {
                 .get_typed_func::<(), i64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> i64"))?;
-        match from_wasmtime(func.call(&mut self.store, ())) {
+        let result = from_wasmtime(func.call(&mut self.store, ()));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -730,7 +842,9 @@ impl WasmInstance {
                 .get_typed_func::<i64, i64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature (i64) -> i64"))?;
-        match from_wasmtime(func.call(&mut self.store, a)) {
+        let result = from_wasmtime(func.call(&mut self.store, a));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -744,7 +858,9 @@ impl WasmInstance {
                 .get_typed_func::<(), f64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature () -> f64"))?;
-        match from_wasmtime(func.call(&mut self.store, ())) {
+        let result = from_wasmtime(func.call(&mut self.store, ()));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -758,7 +874,9 @@ impl WasmInstance {
                 .get_typed_func::<f64, f64>(&mut self.store, func_name),
         )
         .with_context(|| format!("failed to resolve export `{func_name}` with signature (f64) -> f64"))?;
-        match from_wasmtime(func.call(&mut self.store, a)) {
+        let result = from_wasmtime(func.call(&mut self.store, a));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -774,7 +892,9 @@ impl WasmInstance {
         .with_context(|| {
             format!("failed to resolve export `{func_name}` with signature (i64, i64) -> i64")
         })?;
-        match from_wasmtime(func.call(&mut self.store, (a, b))) {
+        let result = from_wasmtime(func.call(&mut self.store, (a, b)));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -790,7 +910,9 @@ impl WasmInstance {
         .with_context(|| {
             format!("failed to resolve export `{func_name}` with signature (f64, f64) -> f64")
         })?;
-        match from_wasmtime(func.call(&mut self.store, (a, b))) {
+        let result = from_wasmtime(func.call(&mut self.store, (a, b)));
+        self.record_consumed_fuel();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -841,7 +963,9 @@ impl WasmInstance {
             })?);
         }
 
-        match from_wasmtime(func.call(&mut self.store, args, &mut results_buffer)) {
+        let result = from_wasmtime(func.call(&mut self.store, args, &mut results_buffer));
+        self.record_consumed_fuel();
+        match result {
             Ok(()) => Ok(results_buffer),
             Err(error) => Err(self.classify_call_error(func_name, error)),
         }
@@ -861,111 +985,100 @@ impl WasmInstance {
     ///
     /// Both pointers are treated as unsigned 32-bit offsets into linear memory and are
     /// bounds-checked by the host before any access.
+    #[cfg(test)]
     fn call_bytes(&mut self, func_name: &str, input: &[u8]) -> Result<Vec<u8>> {
-        let (output_ptr, output_len) = self.invoke_bytes(func_name, input)?;
-        if output_len == 0 {
-            return Ok(Vec::new());
-        }
-        let memory = self.memory()?;
-        let data = memory.data(&self.store);
-        Ok(data[output_ptr..output_ptr + output_len].to_vec())
+        Ok(self.invoke_bytes(FunctionTarget::Name(func_name), input.len(), |destination| {
+            destination.copy_from_slice(input);
+            Ok(())
+        })?.to_vec())
     }
 
-    /// Same guest ABI as [`Self::call_bytes`], but copies the output straight into
-    /// `output` and returns the number of bytes written.
-    ///
-    /// Fails if the guest's result does not fit in `output`.
-    fn call_bytes_into(
+    #[cfg(test)]
+    fn call_bytes_into(&mut self, func_name: &str, input: &[u8], output: &mut [u8]) -> Result<usize> {
+        let bytes = self.invoke_bytes(FunctionTarget::Name(func_name), input.len(), |destination| {
+            destination.copy_from_slice(input);
+            Ok(())
+        })?;
+        output_region(bytes, output.len())?;
+        output[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// Runs the byte ABI, transferring input into guest memory before execution and
+    /// borrowing the validated output only after the guest has returned.
+    fn invoke_bytes(
         &mut self,
-        func_name: &str,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<usize> {
-        let (output_ptr, output_len) = self.invoke_bytes(func_name, input)?;
-        if output_len == 0 {
-            return Ok(0);
+        target: FunctionTarget<'_>,
+        input_len: usize,
+        copy_input: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<&[u8]> {
+        if let FunctionTarget::Id(id) = target {
+            let entry = self.resolved_function(id)?;
+            if !matches!(entry.call, ResolvedCall::Bytes(_)) {
+                bail!("incompatible resolved byte call signature for {:?}", entry.name);
+            }
         }
-        if output_len > output.len() {
-            bail!(
-                "output buffer is too small: module returned {output_len} bytes but the destination buffer has room for {}",
-                output.len()
-            );
-        }
-        let memory = self.memory()?;
-        let data = memory.data(&self.store);
-        output[..output_len].copy_from_slice(&data[output_ptr..output_ptr + output_len]);
-        Ok(output_len)
-    }
-
-    /// Runs the guest byte-buffer export and returns the validated `(ptr, len)` of its
-    /// output region inside linear memory.
-    fn invoke_bytes(&mut self, func_name: &str, input: &[u8]) -> Result<(usize, usize)> {
-        let input_len = i32::try_from(input.len())
+        let length = i32::try_from(input_len)
             .context("input buffer is too large for a WebAssembly i32 length")?;
-
         let memory = self.memory()?;
-        let input_ptr: i32 = if input.is_empty() {
+        self.prepare_call(true)?;
+
+        let input_ptr = if length == 0 {
             0
         } else {
-            self.prepare_call(false)?;
-            let alloc = from_wasmtime(
-                self.instance
-                    .get_typed_func::<i32, i32>(&mut self.store, "wasmcore_alloc"),
-            )
-            .context(
+            let alloc = self.allocator.as_ref().context(
                 "module does not export `wasmcore_alloc(i32) -> i32`, which is required to pass non-empty input bytes",
             )?;
-            let ptr = match from_wasmtime(alloc.call(&mut self.store, input_len)) {
-                Ok(ptr) => ptr,
-                Err(error) => return Err(self.classify_call_error("wasmcore_alloc", error)),
-            };
-
+            let ptr = from_wasmtime(alloc.call(&mut self.store, length))
+                .map_err(|error| self.classify_call_error("wasmcore_alloc", error))?;
             let start = ptr as u32 as usize;
-            let end = start
-                .checked_add(input.len())
-                .context("input buffer address overflow")?;
+            let end = start.checked_add(input_len).context("input buffer address overflow")?;
             let data = memory.data_mut(&mut self.store);
             let memory_len = data.len();
             let destination = data.get_mut(start..end).ok_or_else(|| {
                 anyhow!(
-                    "`wasmcore_alloc({input_len})` returned an out-of-bounds pointer {start} (linear memory is {memory_len} bytes)"
+                    "`wasmcore_alloc({length})` returned an out-of-bounds pointer {start} (linear memory is {memory_len} bytes)"
                 )
             })?;
-            destination.copy_from_slice(input);
+            copy_input(destination)?;
+
+            // Keep the existing independent budget for the second phase and preserve
+            // any cancellation issued while the allocator or transfer was running.
+            self.prepare_call(false)?;
             ptr
         };
 
-        // Give the guest function the full per-call budget, independent of how much
-        // fuel and time the allocation helper consumed.
-        self.prepare_call(false)?;
-        let func = from_wasmtime(
-            self.instance
-                .get_typed_func::<(i32, i32), i64>(&mut self.store, func_name),
-        )
-        .with_context(|| {
-            format!("failed to resolve export `{func_name}` with signature (i32, i32) -> i64")
-        })?;
-        let packed = match from_wasmtime(func.call(&mut self.store, (input_ptr, input_len))) {
-            Ok(packed) => packed,
-            Err(error) => return Err(self.classify_call_error(func_name, error)),
+        let func = match target {
+            FunctionTarget::Name(name) => from_wasmtime(
+                self.instance.get_typed_func::<(i32, i32), i64>(&mut self.store, name),
+            ).with_context(|| {
+                format!("failed to resolve export `{name}` with signature (i32, i32) -> i64")
+            })?,
+            FunctionTarget::Id(id) => match &self.resolved[id as u32 as usize].call {
+                ResolvedCall::Bytes(func) => func.clone(),
+                _ => unreachable!("validated byte call signature"),
+            },
         };
+        let result = from_wasmtime(func.call(&mut self.store, (input_ptr, length)));
+        self.record_consumed_fuel();
+        let packed = result.map_err(|error| {
+            let name = match target {
+                FunctionTarget::Name(name) => name,
+                FunctionTarget::Id(id) => &self.resolved[id as u32 as usize].name,
+            };
+            self.classify_call_error(name, error)
+        })?;
 
         let (output_ptr, output_len) = unpack_buffer(packed);
         if output_len == 0 {
-            return Ok((0, 0));
+            return Ok(&[]);
         }
-
         let data = memory.data(&self.store);
-        let end = output_ptr
-            .checked_add(output_len)
-            .context("output buffer address overflow")?;
-        if end > data.len() {
-            bail!(
-                "module returned an out-of-bounds output buffer (ptr={output_ptr}, len={output_len}, linear memory is {} bytes)",
-                data.len()
-            );
-        }
-        Ok((output_ptr, output_len))
+        let end = output_ptr.checked_add(output_len).context("output buffer address overflow")?;
+        data.get(output_ptr..end).ok_or_else(|| anyhow!(
+            "module returned an out-of-bounds output buffer (ptr={output_ptr}, len={output_len}, linear memory is {} bytes)",
+            data.len()
+        ))
     }
 
     /// Returns whether the module exports a function or other item with this name.
@@ -983,40 +1096,15 @@ impl WasmInstance {
     ///
     /// `offset` is interpreted as an unsigned 32-bit wasm address (like guest pointers),
     /// so values above 2 GiB may be negative as Java `int`s.
-    fn read_memory(&mut self, offset: i32, length: i32) -> Result<Vec<u8>> {
-        let length = usize::try_from(length)
-            .map_err(|_| anyhow!("read length must not be negative, got {length}"))?;
-        let start = offset as u32 as usize;
-        let end = start
-            .checked_add(length)
-            .context("memory read range overflow")?;
+    fn read_memory(&mut self, offset: i32, length: i32) -> Result<&[u8]> {
         let memory = self.memory()?;
-        let data = memory.data(&self.store);
-        let slice = data.get(start..end).ok_or_else(|| {
-            anyhow!(
-                "memory range {start}..{end} is out of bounds (linear memory is {} bytes)",
-                data.len()
-            )
-        })?;
-        Ok(slice.to_vec())
+        read_memory_region(memory.data(&self.store), offset, length)
     }
 
-    /// Copies `data` into linear memory starting at the wasm pointer `offset`.
-    fn write_memory(&mut self, offset: i32, data: &[u8]) -> Result<()> {
-        let start = offset as u32 as usize;
-        let end = start
-            .checked_add(data.len())
-            .context("memory write range overflow")?;
+    /// Returns the writable range beginning at the unsigned wasm pointer.
+    fn write_memory(&mut self, offset: i32, length: usize) -> Result<&mut [u8]> {
         let memory = self.memory()?;
-        let memory_data = memory.data_mut(&mut self.store);
-        let memory_len = memory_data.len();
-        let destination = memory_data.get_mut(start..end).ok_or_else(|| {
-            anyhow!(
-                "memory range {start}..{end} is out of bounds (linear memory is {memory_len} bytes)"
-            )
-        })?;
-        destination.copy_from_slice(data);
-        Ok(())
+        write_memory_region(memory.data_mut(&mut self.store), offset, length)
     }
 
     /// Calls the guest's `wasmcore_alloc(size) -> ptr` allocator and returns its result.
@@ -1025,14 +1113,12 @@ impl WasmInstance {
             bail!("allocation size must not be negative, got {size}");
         }
         self.prepare_call(true)?;
-        let alloc = from_wasmtime(
-            self.instance
-                .get_typed_func::<i32, i32>(&mut self.store, "wasmcore_alloc"),
-        )
-        .context(
+        let alloc = self.allocator.as_ref().context(
             "module does not export `wasmcore_alloc(i32) -> i32`, which is required for `allocate`",
         )?;
-        match from_wasmtime(alloc.call(&mut self.store, size)) {
+        let result = from_wasmtime(alloc.call(&mut self.store, size));
+        self.record_consumed_fuel();
+        match result {
             Ok(ptr) => Ok(ptr),
             Err(error) => Err(self.classify_call_error("wasmcore_alloc", error)),
         }
@@ -1158,56 +1244,74 @@ fn from_wasmtime<T>(result: wasmtime::Result<T>) -> Result<T> {
     result.map_err(anyhow::Error::from)
 }
 
-/// Returns the process-wide Wasmtime engine, creating it (and starting the epoch ticker)
-/// on first use.
-fn engine() -> Result<&'static Engine> {
-    if let Some(engine) = ENGINE.get() {
-        return Ok(engine);
-    }
-    let mut config = Config::new();
-    // Fuel metering bounds executed instructions; epoch interruption bounds wall-clock
-    // time and supports cancellation. Both turn runaway guests into catchable traps.
-    config.consume_fuel(true);
-    config.epoch_interruption(true);
-    let created =
-        from_wasmtime(Engine::new(&config)).context("failed to create the Wasmtime engine")?;
-    // If another thread won the race to initialize, its engine is kept and ours is
-    // dropped; both are equivalent.
-    let _ = ENGINE.set(created);
-    let engine = ENGINE
-        .get()
-        .ok_or_else(|| anyhow!("Wasmtime engine was not initialized"))?;
-
-    // One tiny background thread advances the epoch every EPOCH_TICK for the lifetime
-    // of the process; the stores' deadline callbacks do the actual timeout/cancel logic.
-    EPOCH_TICKER.get_or_init(|| {
-        let ticker_engine = engine.clone();
-        let spawned = std::thread::Builder::new()
-            .name("wasmcore-epoch".to_owned())
-            .spawn(move || loop {
-                std::thread::sleep(EPOCH_TICK);
-                ticker_engine.increment_epoch();
-            });
-        if let Err(error) = spawned {
-            eprintln!("[wasmcore] failed to start the epoch ticker thread: {error}");
-        }
-    });
-
-    Ok(engine)
+/// Returns the engine for the requested fuel mode, with a shared ticker for both.
+fn engine_for(fuel_limit: u64) -> Result<&'static Engine> {
+    let metered = fuel_limit > 0;
+    let singleton = if metered { &STANDARD_ENGINE } else { &FAST_ENGINE };
+    singleton
+        .get_or_init(|| {
+            let mut config = Config::new();
+            config
+                .consume_fuel(metered)
+                .epoch_interruption(true)
+                .cranelift_opt_level(OptLevel::Speed)
+                .wasm_simd(true)
+                .wasm_bulk_memory(true)
+                .wasm_multi_value(true)
+                .parallel_compilation(true);
+            let engine = Engine::new(&config).map_err(|error| format!("{error:#}"))?;
+            EPOCH_TICKER
+                .get_or_init(|| {
+                    std::thread::Builder::new()
+                        .name("wasmcore-epoch".to_owned())
+                        .spawn(|| loop {
+                            std::thread::sleep(EPOCH_TICK);
+                            for engine in [&STANDARD_ENGINE, &FAST_ENGINE] {
+                                if let Some(Ok(engine)) = engine.get() {
+                                    engine.increment_epoch();
+                                }
+                            }
+                        })
+                        .map(|_| ())
+                        .map_err(|error| format!("failed to start epoch ticker: {error}"))
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            Ok(engine)
+        })
+        .as_ref()
+        .map_err(|error| load_failure(format!("failed to initialize Wasmtime: {error}")))
 }
 
-/// Returns the process-wide JVM handle, capturing it from `env` on first use.
-fn java_vm(env: &mut JNIEnv) -> Result<&'static JavaVM> {
-    if let Some(vm) = JAVA_VM.get() {
-        return Ok(vm);
+#[cfg(test)]
+fn engine() -> Result<&'static Engine> {
+    engine_for(DEFAULT_FUEL_PER_CALL)
+}
+
+/// Resolves JNI metadata in the class loader that loaded the library.
+///
+/// # Safety
+/// The JVM must supply its live invocation interface.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn JNI_OnLoad(
+    vm: *mut jni::sys::JavaVM,
+    _reserved: *mut std::ffi::c_void,
+) -> jint {
+    let initialized = catch_unwind(AssertUnwindSafe(|| -> jni::errors::Result<()> {
+        // SAFETY: the JVM provides its live invocation interface to JNI_OnLoad.
+        let vm = unsafe { JavaVM::from_raw(vm) };
+        let metadata = vm.with_local_frame(16, Metadata::new)?;
+        let _ = JNI.set(metadata);
+        Ok(())
+    }));
+    match initialized {
+        Ok(Ok(())) => jni::sys::JNI_VERSION_1_8,
+        Ok(Err(error)) => {
+            eprintln!("[wasmcore] failed to initialize JNI metadata: {error}");
+            jni::sys::JNI_ERR
+        }
+        Err(_) => jni::sys::JNI_ERR,
     }
-    let created = env
-        .get_java_vm()
-        .context("failed to obtain the JavaVM handle")?;
-    let _ = JAVA_VM.set(created);
-    JAVA_VM
-        .get()
-        .ok_or_else(|| anyhow!("JavaVM handle was not initialized"))
 }
 
 /// Builds the [`Linker`] used to instantiate a module.
@@ -1284,6 +1388,46 @@ fn build_linker(
                     },
                 )
             }
+            HostFunctionKind::Dynamic => {
+                let context = spec.context.clone().ok_or_else(|| {
+                    load_failure(format!(
+                        "dynamic host function `{qualified_name}` is missing its WasmHostContext object"
+                    ))
+                })?;
+                let expected_results = spec.result_types.clone();
+                let func_type = FuncType::new(
+                    engine,
+                    spec.param_types.iter().cloned(),
+                    spec.result_types.iter().cloned(),
+                );
+                linker.func_new(
+                    &spec.module,
+                    &spec.name,
+                    func_type,
+                    move |mut caller: Caller<'_, StoreData>,
+                          params: &[Val],
+                          results: &mut [Val]|
+                          -> wasmtime::Result<()> {
+                        // Expose linear memory if the module exports `memory`; otherwise
+                        // WasmHostContext remains inactive (memory ops throw cleanly).
+                        let _guard = caller
+                            .get_export("memory")
+                            .and_then(|export| export.into_memory())
+                            .map(|memory| {
+                                let data = memory.data_mut(&mut caller);
+                                HostMemoryGuard::enter(data.as_mut_ptr(), data.len())
+                            });
+                        invoke_java_dynamic(
+                            &context,
+                            &callback,
+                            &name,
+                            params,
+                            &expected_results,
+                            results,
+                        )
+                    },
+                )
+            }
         };
         if let Err(error) = registration {
             return Err(load_failure(format!(
@@ -1301,7 +1445,7 @@ fn build_linker(
 /// `WasmHostException` on the Java side.
 fn call_java<T>(
     qualified_name: &str,
-    call: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>,
+    call: impl FnOnce(&mut Env) -> jni::errors::Result<T>,
 ) -> wasmtime::Result<T> {
     let failed = |message: String| {
         wasmtime::Error::new(HostFailure {
@@ -1309,121 +1453,160 @@ fn call_java<T>(
             message,
         })
     };
-    let java_vm = JAVA_VM.get().ok_or_else(|| {
-        failed(format!(
-            "host function `{qualified_name}` cannot run because the JVM handle is not initialized"
-        ))
-    })?;
-    let mut env = java_vm.attach_current_thread().map_err(|error| {
-        failed(format!(
-            "host function `{qualified_name}` failed to attach to the JVM: {error}"
-        ))
-    })?;
-    match call(&mut env) {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if env.exception_check().unwrap_or(false) {
-                let description = take_pending_exception(&mut env);
-                Err(failed(format!(
-                    "host function `{qualified_name}` threw {description}"
-                )))
-            } else {
-                Err(failed(format!(
-                    "host function `{qualified_name}` failed: {error}"
-                )))
+    let result = JavaVM::singleton().and_then(|vm| {
+        // JNI calls originate on attached Java threads. Primitive callbacks create no
+        // local references on success; dynamic callbacks use a separate local frame.
+        vm.with_top_local_frame(|env| match call(env) {
+            Err(_) if env.exception_check() => {
+                let description = take_pending_exception(env);
+                Ok(Err(failed(format!("host function `{qualified_name}` threw {description}"))))
             }
-        }
-    }
+            result => Ok(result.map_err(|error| {
+                failed(format!("host function `{qualified_name}` failed: {error}"))
+            })),
+        })
+    });
+    result.map_err(|error| {
+        failed(format!("host function `{qualified_name}` could not access the JVM: {error}"))
+    })?
 }
 
 /// Calls `WasmHostFunction.invoke(int, int)`.
 fn invoke_java_i32_to_i32(
-    callback: &GlobalRef,
+    callback: &GlobalObject,
     qualified_name: &str,
     a: i32,
     b: i32,
 ) -> wasmtime::Result<i32> {
     call_java(qualified_name, |env| {
-        env.call_method(
-            callback.as_obj(),
-            "invoke",
-            "(II)I",
-            &[JValue::Int(a), JValue::Int(b)],
-        )?
+        // SAFETY: registration validates the callback interface and these arguments match it.
+        unsafe { metadata().host(HostFunctionKind::Int2Int).call(env, callback.as_obj(), [JValue::Int(a), JValue::Int(b)]) }?
         .i()
     })
 }
 
 /// Calls `WasmHostFunctionLong.invoke(long, long)`.
 fn invoke_java_i64_to_i64(
-    callback: &GlobalRef,
+    callback: &GlobalObject,
     qualified_name: &str,
     a: i64,
     b: i64,
 ) -> wasmtime::Result<i64> {
     call_java(qualified_name, |env| {
-        env.call_method(
-            callback.as_obj(),
-            "invoke",
-            "(JJ)J",
-            &[JValue::Long(a), JValue::Long(b)],
-        )?
+        // SAFETY: registration validates the callback interface and these arguments match it.
+        unsafe { metadata().host(HostFunctionKind::Long2Long).call(env, callback.as_obj(), [JValue::Long(a), JValue::Long(b)]) }?
         .j()
     })
 }
 
 /// Calls `WasmHostFunctionDouble.invoke(double, double)`.
 fn invoke_java_f64_to_f64(
-    callback: &GlobalRef,
+    callback: &GlobalObject,
     qualified_name: &str,
     a: f64,
     b: f64,
 ) -> wasmtime::Result<f64> {
     call_java(qualified_name, |env| {
-        env.call_method(
-            callback.as_obj(),
-            "invoke",
-            "(DD)D",
-            &[JValue::Double(a), JValue::Double(b)],
-        )?
+        // SAFETY: registration validates the callback interface and these arguments match it.
+        unsafe { metadata().host(HostFunctionKind::Double2Double).call(env, callback.as_obj(), [JValue::Double(a), JValue::Double(b)]) }?
         .d()
     })
 }
 
 /// Calls `WasmHostFunctionVoid.invoke(int, int)`.
 fn invoke_java_i32_to_void(
-    callback: &GlobalRef,
+    callback: &GlobalObject,
     qualified_name: &str,
     a: i32,
     b: i32,
 ) -> wasmtime::Result<()> {
     call_java(qualified_name, |env| {
-        env.call_method(
-            callback.as_obj(),
-            "invoke",
-            "(II)V",
-            &[JValue::Int(a), JValue::Int(b)],
-        )?;
+        // SAFETY: registration validates the callback interface and these arguments match it.
+        unsafe { metadata().host(HostFunctionKind::Int2Void).call(env, callback.as_obj(), [JValue::Int(a), JValue::Int(b)]) }?;
         Ok(())
+    })
+}
+
+/// Calls `WasmDynamicHostFunction.call(WasmHostContext, Object[]) -> Object[]`.
+fn invoke_java_dynamic(
+    context: &GlobalObject,
+    callback: &GlobalObject,
+    qualified_name: &str,
+    params: &[Val],
+    expected_results: &[ValType],
+    results: &mut [Val],
+) -> wasmtime::Result<()> {
+    call_java(qualified_name, |env| {
+        env.with_local_frame(16, |env| {
+            let boxed_args = box_java_results(env, params)?;
+            // SAFETY: registration checked the callback interface and both objects match the signature.
+            let returned = unsafe {
+                metadata().host(HostFunctionKind::Dynamic).call(env, callback.as_obj(), [
+                    JValue::Object(context.as_obj()),
+                    JValue::Object(&boxed_args),
+                ])
+            }?.l()?;
+            let invalid = |env: &mut Env, message: String| -> jni::errors::Result<()> {
+                throw_message(env, "java/lang/IllegalStateException", &message)?;
+                Err(jni::errors::Error::JavaException)
+            };
+            if returned.is_null() {
+                return if expected_results.is_empty() {
+                    Ok(())
+                } else {
+                    invalid(env, format!(
+                        "dynamic host function `{qualified_name}` returned null, expected {} value(s)", expected_results.len()
+                    ))
+                };
+            }
+            // SAFETY: the cached callback method returns Object[].
+            let array = unsafe { JObjectArray::<JObject>::from_raw(env, returned.into_raw()) };
+            let length = array.len(env)?;
+            if length != expected_results.len() {
+                return invalid(env, format!(
+                    "dynamic host function `{qualified_name}` returned {length} values, expected {}", expected_results.len()
+                ));
+            }
+            let types = metadata();
+            for (index, (expected, result)) in expected_results.iter().zip(results.iter_mut()).enumerate() {
+                let element = array.get_element(env, index)?;
+                if element.is_null() {
+                    return invalid(env, format!(
+                        "dynamic host function `{qualified_name}` returned null at result index {index}"
+                    ));
+                }
+                let (number, name) = match expected {
+                    ValType::I32 => (&types.integer, "Integer"),
+                    ValType::I64 => (&types.long, "Long"),
+                    ValType::F32 => (&types.float, "Float"),
+                    ValType::F64 => (&types.double, "Double"),
+                    other => return invalid(env, format!("unsupported result type `{other}`")),
+                };
+                if !env.is_instance_of(&element, number.unbox.class())? {
+                    return invalid(env, format!(
+                        "dynamic host function `{qualified_name}` expected {name} at result index {index}"
+                    ));
+                }
+                // SAFETY: the wrapper class was checked and the accessor takes no arguments.
+                *result = unsafe { unbox_number(env, &element, number) }?;
+            }
+            Ok(())
+        })
     })
 }
 
 /// Calls `WasmHostFunctionWithMemory.invoke(WasmHostContext, int, int)`.
 fn invoke_java_with_memory(
-    context: &GlobalRef,
-    callback: &GlobalRef,
+    context: &GlobalObject,
+    callback: &GlobalObject,
     qualified_name: &str,
     a: i32,
     b: i32,
 ) -> wasmtime::Result<i32> {
     call_java(qualified_name, |env| {
         let context_object = context.as_obj();
-        env.call_method(
-            callback.as_obj(),
-            "invoke",
-            "(Ldev/wasmcore/WasmHostContext;II)I",
-            &[JValue::Object(context_object), JValue::Int(a), JValue::Int(b)],
-        )?
+        // SAFETY: registration validates the callback interface and these arguments match it.
+        unsafe { metadata().host(HostFunctionKind::Int2IntWithMemory).call(env, callback.as_obj(), [JValue::Object(context_object), JValue::Int(a), JValue::Int(b)]) }?
         .i()
     })
 }
@@ -1440,24 +1623,25 @@ fn default_val(ty: &ValType) -> Result<Val> {
 }
 
 /// Clears the pending Java exception and returns a readable `toString()` description.
-fn take_pending_exception(env: &mut JNIEnv) -> String {
-    let throwable = match env.exception_occurred() {
-        Ok(throwable) => throwable,
-        Err(error) => {
-            let _ = env.exception_clear();
-            return format!("a Java exception (could not be read: {error})");
-        }
+fn take_pending_exception(env: &mut Env) -> String {
+    let Some(throwable) = env.exception_occurred() else {
+        return "a Java exception (no description)".to_owned();
     };
-    let _ = env.exception_clear();
+    env.exception_clear();
+    let throwable = throwable.auto();
 
-    let formatted: Option<String> = env
-        .call_method(&throwable, "toString", "()Ljava/lang/String;", &[])
+    // SAFETY: ExceptionOccurred returns a Throwable and toString takes no arguments.
+    let formatted = unsafe { metadata().throwable_string.call(env, throwable.as_ref(), []) }
         .ok()
         .and_then(|value| value.l().ok())
         .and_then(|object| {
-            let string = JString::from(object);
-            env.get_string(&string).ok().map(|text| text.into())
+            // SAFETY: Throwable.toString returns String.
+            let string = unsafe { JString::from_raw(env, object.into_raw()) }.auto();
+            string.try_to_string(env).ok()
         });
+    if env.exception_check() {
+        env.exception_clear();
+    }
     match formatted {
         Some(description) if !description.is_empty() => description,
         _ => "a Java exception (no description)".to_owned(),
@@ -1469,19 +1653,13 @@ fn take_pending_exception(env: &mut JNIEnv) -> String {
 /// `max_module_bytes` bounds the size of the input accepted for compilation, which also
 /// bounds the host CPU and memory spent compiling (compilation itself is not covered by
 /// fuel or epoch interruption).
-fn compile_module(engine: &Engine, wasm_bytes: &[u8], max_module_bytes: usize) -> Result<Module> {
-    if max_module_bytes == 0 {
-        return Err(load_failure("maxModuleBytes must be greater than zero"));
-    }
-    if wasm_bytes.len() > max_module_bytes {
-        return Err(load_failure(format!(
-            "module is too large: {} bytes exceeds the configured limit of {} bytes",
-            wasm_bytes.len(),
-            max_module_bytes
-        )));
-    }
-    from_wasmtime(Module::new(engine, wasm_bytes))
-        .map_err(|error| load_failure(format!("failed to compile WebAssembly module: {error:#}")))
+fn compile_module(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    max_module_bytes: usize,
+    cache_dir: Option<&Path>,
+) -> Result<Module> {
+    compile_with_optional_cache(engine, wasm_bytes, max_module_bytes, cache_dir)
 }
 
 /// Creates a fresh store and instantiates `module` in it.
@@ -1499,8 +1677,8 @@ fn instantiate_module(
     wasi_config: Option<&WasiConfig>,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<WasmInstance> {
-    if fuel_limit == 0 {
-        return Err(load_failure("fuelLimit must be greater than zero"));
+    if !Engine::same(engine, module.engine()) || !Engine::same(engine, engine_for(fuel_limit)?) {
+        return Err(load_failure("compiled module engine does not match the requested fuel mode"));
     }
     if memory_limit_bytes == 0 || memory_limit_bytes as u64 > MAX_MEMORY_LIMIT_BYTES {
         return Err(load_failure(format!(
@@ -1517,7 +1695,7 @@ fn instantiate_module(
     // cancellation flag, otherwise re-arm the deadline for one more tick.
     store.epoch_deadline_callback(|mut state| {
         let data = state.data_mut();
-        if data.cancel_flag.load(Ordering::Relaxed) {
+        if data.cancel_flag.load(Ordering::Acquire) {
             data.interrupt_reason = Some(InterruptReason::Cancelled);
             return Ok(UpdateDeadline::Interrupt);
         }
@@ -1529,8 +1707,10 @@ fn instantiate_module(
         }
         Ok(UpdateDeadline::Continue(1))
     });
-    from_wasmtime(store.set_fuel(fuel_limit))
-        .map_err(|error| load_failure(format!("failed to set the initial fuel budget: {error:#}")))?;
+    if fuel_limit > 0 {
+        from_wasmtime(store.set_fuel(fuel_limit))
+            .map_err(|error| load_failure(format!("failed to set the initial fuel budget: {error:#}")))?;
+    }
     store.data_mut().deadline = if timeout_ms == 0 {
         None
     } else {
@@ -1540,16 +1720,27 @@ fn instantiate_module(
 
     let linker = build_linker(engine, host_functions, wasi_config.is_some())?;
     let instance = from_wasmtime(linker.instantiate(&mut store, module)).map_err(|error| {
-        load_failure(format!(
-            "failed to instantiate WebAssembly module: {error:#}"
-        ))
+        let mut message = format!("failed to instantiate WebAssembly module: {error:#}");
+        if wasi_config.is_none() && message.contains("wasi_snapshot_preview1") {
+            message.push_str(
+                " (hint: this module imports WASI Preview 1 functions; enable WASI with WasmModuleOptions.withWasi(WasiOptions.defaults()))",
+            );
+        }
+        load_failure(message)
     })?;
 
+    let memory = instance.get_memory(&mut store, "memory");
+    let allocator = instance.get_typed_func::<i32, i32>(&mut store, "wasmcore_alloc").ok();
     let (exports, imports) = describe_module(module);
     Ok(WasmInstance {
         store,
         instance,
+        generation: 0,
+        resolved: Vec::new(),
+        memory,
+        allocator,
         fuel_limit,
+        last_consumed_fuel: 0,
         timeout_ms,
         exports,
         imports,
@@ -1608,6 +1799,7 @@ fn with_instance<T>(handle: i64, body: impl FnOnce(&mut WasmInstance) -> Result<
 fn store_instance(instance: WasmInstance, cancel_flag: Arc<AtomicBool>) -> i64 {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let slot = Arc::new(InstanceSlot {
+        metered: instance.fuel_limit > 0,
         instance: Mutex::new(instance),
         cancel_flag,
     });
@@ -1624,9 +1816,10 @@ fn load_impl(
     max_module_bytes: usize,
     host_functions: &[HostFunctionSpec],
     wasi_config: Option<&WasiConfig>,
+    cache_dir: Option<&Path>,
 ) -> Result<i64> {
-    let engine = engine()?;
-    let module = compile_module(engine, wasm_bytes, max_module_bytes)?;
+    let engine = engine_for(fuel_limit)?;
+    let module = compile_module(engine, wasm_bytes, max_module_bytes, cache_dir)?;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let instance = instantiate_module(
         engine,
@@ -1654,6 +1847,7 @@ fn reload_impl(
     max_module_bytes: usize,
     host_functions: &[HostFunctionSpec],
     wasi_config: Option<&WasiConfig>,
+    cache_dir: Option<&Path>,
 ) -> Result<bool> {
     if handle == INVALID_HANDLE {
         bail!("invalid module handle: {handle}");
@@ -1668,12 +1862,16 @@ fn reload_impl(
         }
     };
 
+    if slot.metered != (fuel_limit > 0) {
+        return Err(load_failure("hot reload must preserve the module's fuel mode"));
+    }
+
     // Compile and instantiate outside every lock: the old instance keeps serving calls
     // meanwhile. The replacement shares the slot's cancellation flag so `cancel(handle)`
     // keeps working across the swap.
-    let engine = engine()?;
-    let module = compile_module(engine, wasm_bytes, max_module_bytes)?;
-    let replacement = instantiate_module(
+    let engine = engine_for(fuel_limit)?;
+    let module = compile_module(engine, wasm_bytes, max_module_bytes, cache_dir)?;
+    let mut replacement = instantiate_module(
         engine,
         &module,
         fuel_limit,
@@ -1698,6 +1896,8 @@ fn reload_impl(
         // Unloaded (or replaced) while the replacement was compiling; drop it.
         return Ok(false);
     }
+    replacement.generation = instance.generation.checked_add(1)
+        .context("module reload generation exhausted")?;
     let previous = std::mem::replace(&mut *instance, replacement);
     drop(map);
     drop(instance);
@@ -1723,7 +1923,7 @@ fn cancel_impl(handle: i64) -> bool {
     let slot = read_instances().get(&handle).cloned();
     match slot {
         Some(slot) => {
-            slot.cancel_flag.store(true, Ordering::SeqCst);
+            slot.cancel_flag.store(true, Ordering::Release);
             true
         }
         None => false,
@@ -1734,27 +1934,41 @@ fn cancel_impl(handle: i64) -> bool {
 // Compiled modules (compile once, instantiate many times)
 // ---------------------------------------------------------------------------
 
-fn compiled_modules() -> &'static RwLock<HashMap<i64, Arc<Module>>> {
+fn compiled_modules() -> &'static RwLock<HashMap<i64, Arc<CompiledEntry>>> {
     COMPILED_MODULES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn read_compiled_modules() -> RwLockReadGuard<'static, HashMap<i64, Arc<Module>>> {
+fn read_compiled_modules() -> RwLockReadGuard<'static, HashMap<i64, Arc<CompiledEntry>>> {
     compiled_modules()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn write_compiled_modules() -> RwLockWriteGuard<'static, HashMap<i64, Arc<Module>>> {
+fn write_compiled_modules() -> RwLockWriteGuard<'static, HashMap<i64, Arc<CompiledEntry>>> {
     compiled_modules()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Compiles `wasm_bytes` once and stores the reusable [`Module`] under a fresh handle.
-fn compile_impl(wasm_bytes: &[u8], max_module_bytes: usize) -> Result<i64> {
-    let module = compile_module(engine()?, wasm_bytes, max_module_bytes)?;
+struct CompiledEntry {
+    standard: Module,
+    // Instance options can select either engine. Compile the alternate artifact once on demand.
+    fast: Mutex<Option<Module>>,
+    wasm_bytes: Box<[u8]>,
+    cache_dir: Option<std::path::PathBuf>,
+}
+
+/// Compiles the standard artifact and stores it under a fresh handle.
+fn compile_impl(wasm_bytes: &[u8], max_module_bytes: usize, cache_dir: Option<&Path>) -> Result<i64> {
+    let standard = compile_module(engine_for(1)?, wasm_bytes, max_module_bytes, cache_dir)?;
+    let compiled = CompiledEntry {
+        standard,
+        fast: Mutex::new(None),
+        wasm_bytes: wasm_bytes.into(),
+        cache_dir: cache_dir.map(Path::to_path_buf),
+    };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    write_compiled_modules().insert(handle, Arc::new(module));
+    write_compiled_modules().insert(handle, Arc::new(compiled));
     Ok(handle)
 }
 
@@ -1767,15 +1981,33 @@ fn instantiate_compiled_impl(
     host_functions: &[HostFunctionSpec],
     wasi_config: Option<&WasiConfig>,
 ) -> Result<i64> {
-    let module = read_compiled_modules()
+    let compiled = read_compiled_modules()
         .get(&compiled_handle)
         .cloned()
         .ok_or_else(|| {
             anyhow!("unknown or already released compiled module handle: {compiled_handle}")
         })?;
+    let engine = engine_for(fuel_limit)?;
+    let module = if fuel_limit > 0 {
+        compiled.standard.clone()
+    } else {
+        let mut fast = compiled.fast.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(module) = fast.as_ref() {
+            module.clone()
+        } else {
+            let module = compile_module(
+                engine,
+                &compiled.wasm_bytes,
+                compiled.wasm_bytes.len(),
+                compiled.cache_dir.as_deref(),
+            )?;
+            *fast = Some(module.clone());
+            module
+        }
+    };
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let instance = instantiate_module(
-        engine()?,
+        engine,
         &module,
         fuel_limit,
         timeout_ms,
@@ -1799,6 +2031,10 @@ fn release_compiled_impl(compiled_handle: i64) {
 
 fn call_void_impl(handle: i64, func_name: &str) -> Result<()> {
     with_instance(handle, |instance| instance.call_void(func_name))
+}
+
+fn last_consumed_fuel_impl(handle: i64) -> Result<u64> {
+    with_instance(handle, |instance| Ok(instance.last_consumed_fuel))
 }
 
 fn drain_stdout_impl(handle: i64) -> Result<Vec<u8>> {
@@ -1873,6 +2109,7 @@ fn imports_impl(handle: i64) -> Result<Vec<ExternInfo>> {
     with_instance(handle, |instance| Ok(instance.imports.clone()))
 }
 
+#[cfg(test)]
 fn call_bytes_impl(handle: i64, func_name: &str, input: &[u8]) -> Result<Vec<u8>> {
     with_instance(handle, |instance| instance.call_bytes(func_name, input))
 }
@@ -1881,12 +2118,17 @@ fn has_export_impl(handle: i64, name: &str) -> Result<bool> {
     with_instance(handle, |instance| Ok(instance.has_export(name)))
 }
 
+#[cfg(test)]
 fn read_memory_impl(handle: i64, offset: i32, length: i32) -> Result<Vec<u8>> {
-    with_instance(handle, |instance| instance.read_memory(offset, length))
+    with_instance(handle, |instance| Ok(instance.read_memory(offset, length)?.to_vec()))
 }
 
+#[cfg(test)]
 fn write_memory_impl(handle: i64, offset: i32, data: &[u8]) -> Result<()> {
-    with_instance(handle, |instance| instance.write_memory(offset, data))
+    with_instance(handle, |instance| {
+        instance.write_memory(offset, data.len())?.copy_from_slice(data);
+        Ok(())
+    })
 }
 
 fn memory_size_impl(handle: i64) -> Result<u64> {
@@ -1912,26 +2154,39 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 /// Clears any pending JVM exception and throws a freshly constructed one.
-fn throw_new_object(env: &mut JNIEnv, class_name: &str, signature: &str, args: &[JValue]) -> Result<()> {
-    let class = env.find_class(class_name)?;
-    let object = env.new_object(class, signature, args)?;
-    Ok(env.throw(JThrowable::from(object))?)
+fn throw_new_object<const N: usize>(
+    env: &mut Env,
+    class_name: &str,
+    args: [JValue<'_>; N],
+) -> Result<()> {
+    // SAFETY: exception helpers supply arguments matching each cached constructor.
+    let object = unsafe { metadata().exception(class_name).construct(env, args) }?;
+    Ok(throw_java_exception(env, object)?)
 }
 
-fn throw_with_one_string(env: &mut JNIEnv, class_name: &str, message: &str) -> Result<()> {
-    let message_string = env.new_string(message)?;
-    throw_new_object(
-        env,
-        class_name,
-        "(Ljava/lang/String;)V",
-        &[JValue::Object(&message_string)],
-    )
+fn throw_message(env: &mut Env, class_name: &str, message: &str) -> jni::errors::Result<()> {
+    let message = env.new_string(message)?;
+    // SAFETY: the callers select an exception with a cached (String) constructor.
+    let object = unsafe { metadata().exception(class_name).construct(env, [JValue::Object(&message)]) }?;
+    throw_java_exception(env, object)
+}
+
+fn throw_java_exception(env: &mut Env, object: JObject) -> jni::errors::Result<()> {
+    // SAFETY: the object was constructed from a cached exception class.
+    let exception = unsafe { JThrowable::from_raw(env, object.into_raw()) };
+    match env.throw(exception) {
+        Err(jni::errors::Error::JavaException) => Ok(()),
+        result => result,
+    }
+}
+
+fn throw_with_one_string(env: &mut Env, class_name: &str, message: &str) -> Result<()> {
+    Ok(throw_message(env, class_name, message)?)
 }
 
 fn throw_with_two_strings(
-    env: &mut JNIEnv,
+    env: &mut Env,
     class_name: &str,
-    signature: &str,
     first: &str,
     second: &str,
 ) -> Result<()> {
@@ -1940,15 +2195,14 @@ fn throw_with_two_strings(
     throw_new_object(
         env,
         class_name,
-        signature,
-        &[JValue::Object(&first_string), JValue::Object(&second_string)],
+
+        [JValue::Object(&first_string), JValue::Object(&second_string)],
     )
 }
 
 fn throw_with_three_strings(
-    env: &mut JNIEnv,
+    env: &mut Env,
     class_name: &str,
-    signature: &str,
     first: &str,
     second: &str,
     third: &str,
@@ -1959,8 +2213,8 @@ fn throw_with_three_strings(
     throw_new_object(
         env,
         class_name,
-        signature,
-        &[
+
+        [
             JValue::Object(&first_string),
             JValue::Object(&second_string),
             JValue::Object(&third_string),
@@ -1988,9 +2242,8 @@ impl fmt::Display for GuestExit {
 impl std::error::Error for GuestExit {}
 
 fn throw_with_strings_and_int(
-    env: &mut JNIEnv,
+    env: &mut Env,
     class_name: &str,
-    signature: &str,
     message: &str,
     function: &str,
     value: jint,
@@ -2000,8 +2253,8 @@ fn throw_with_strings_and_int(
     throw_new_object(
         env,
         class_name,
-        signature,
-        &[
+
+        [
             JValue::Object(&message_string),
             JValue::Object(&function_string),
             JValue::Int(value),
@@ -2010,9 +2263,8 @@ fn throw_with_strings_and_int(
 }
 
 fn throw_with_strings_and_long(
-    env: &mut JNIEnv,
+    env: &mut Env,
     class_name: &str,
-    signature: &str,
     message: &str,
     function: &str,
     value: jlong,
@@ -2022,8 +2274,8 @@ fn throw_with_strings_and_long(
     throw_new_object(
         env,
         class_name,
-        signature,
-        &[
+
+        [
             JValue::Object(&message_string),
             JValue::Object(&function_string),
             JValue::Long(value),
@@ -2033,12 +2285,10 @@ fn throw_with_strings_and_long(
 
 /// Throws the most specific Java exception for `error`.
 ///
-/// Falls back to `WasmExecutionException(message)` if a typed exception cannot be
-/// constructed (for example because the native library is driven without the Java
-/// library on the classpath).
-fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
+/// Falls back to `WasmExecutionException(message)` if a typed exception cannot be constructed.
+fn throw_failure(env: &mut Env, error: &anyhow::Error) {
+    if env.exception_check() {
+        env.exception_clear();
     }
     let message = format!("{error:#}");
 
@@ -2046,7 +2296,6 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
         throw_with_strings_and_long(
             env,
             FUEL_EXCEPTION_CLASS,
-            "(Ljava/lang/String;Ljava/lang/String;J)V",
             &message,
             &fuel.function,
             jlong::try_from(fuel.limit).unwrap_or(jlong::MAX),
@@ -2055,7 +2304,6 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
         throw_with_strings_and_long(
             env,
             TIMEOUT_EXCEPTION_CLASS,
-            "(Ljava/lang/String;Ljava/lang/String;J)V",
             &message,
             &timeout.function,
             jlong::try_from(timeout.timeout_ms).unwrap_or(jlong::MAX),
@@ -2064,7 +2312,6 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
         throw_with_two_strings(
             env,
             CANCELLED_EXCEPTION_CLASS,
-            "(Ljava/lang/String;Ljava/lang/String;)V",
             &message,
             &cancelled.function,
         )
@@ -2072,7 +2319,6 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
         throw_with_strings_and_int(
             env,
             EXIT_EXCEPTION_CLASS,
-            "(Ljava/lang/String;Ljava/lang/String;I)V",
             &message,
             &exit.function,
             exit.code,
@@ -2081,7 +2327,6 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
         throw_with_three_strings(
             env,
             HOST_EXCEPTION_CLASS,
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
             &message,
             &host.function,
             &host.host_function,
@@ -2090,7 +2335,6 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
         throw_with_three_strings(
             env,
             TRAP_EXCEPTION_CLASS,
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
             &message,
             &trap.function,
             trap.kind,
@@ -2099,7 +2343,6 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
         throw_with_three_strings(
             env,
             TRAP_EXCEPTION_CLASS,
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
             &message,
             &limit.function,
             "OUT_OF_MEMORY",
@@ -2111,84 +2354,81 @@ fn throw_failure(env: &mut JNIEnv, error: &anyhow::Error) {
     };
 
     if thrown.is_err() {
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+        if env.exception_check() {
+            env.exception_clear();
         }
         eprintln!("[wasmcore] failed to construct a typed exception; falling back: {message}");
-        if let Err(error) = env.throw_new(EXCEPTION_CLASS, &message) {
+        if let Err(error) = throw_with_one_string(env, EXCEPTION_CLASS, &message) {
             eprintln!("[wasmcore] failed to throw {EXCEPTION_CLASS}: {error}");
-            let _ = env.throw_new("java/lang/RuntimeException", &message);
+            if !env.exception_check() {
+                let _ = throw_message(env, "java/lang/RuntimeException", &message);
+            }
         }
     }
 }
 
 /// Throws `dev.wasmcore.WasmExecutionException` for native-level failures (panics).
-fn throw_wasm_exception(env: &mut JNIEnv, message: &str) {
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
+fn throw_wasm_exception(env: &mut Env, message: &str) {
+    if env.exception_check() {
+        env.exception_clear();
     }
-    if let Err(error) = env.throw_new(EXCEPTION_CLASS, message) {
+    if let Err(error) = throw_with_one_string(env, EXCEPTION_CLASS, message) {
         eprintln!(
             "[wasmcore] failed to throw {EXCEPTION_CLASS}: {error}; original message: {message}"
         );
-        let _ = env.throw_new("java/lang/RuntimeException", message);
+        if !env.exception_check() {
+            let _ = throw_message(env, "java/lang/RuntimeException", message);
+        }
     }
 }
 
 /// Guards a native method body: converts errors into typed Java exceptions and panics
 /// into `WasmExecutionException`, returning `on_error` instead of ever unwinding into
 /// the JVM.
-fn jni_guard<'local, T, F>(env: &mut JNIEnv<'local>, on_error: T, body: F) -> T
+fn jni_guard<'local, T: Default, F>(env: &mut EnvUnowned<'local>, on_error: T, body: F) -> T
 where
-    F: FnOnce(&mut JNIEnv<'local>) -> Result<T>,
+    F: FnOnce(&mut Env<'local>) -> Result<T>,
 {
-    match catch_unwind(AssertUnwindSafe(|| body(env))) {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) => {
-            throw_failure(env, &error);
-            on_error
-        }
-        Err(payload) => {
-            let message = format!(
-                "native panic in WasmCore runtime: {}",
-                panic_message(payload.as_ref())
-            );
-            throw_wasm_exception(env, &message);
-            on_error
-        }
-    }
+    env.with_env(|env| -> jni::errors::Result<T> {
+        let value = match catch_unwind(AssertUnwindSafe(|| body(env))) {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                throw_failure(env, &error);
+                on_error
+            }
+            Err(payload) => {
+                let message = format!(
+                    "native panic in WasmCore runtime: {}",
+                    panic_message(payload.as_ref())
+                );
+                throw_wasm_exception(env, &message);
+                on_error
+            }
+        };
+        Ok(value)
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 // ---------------------------------------------------------------------------
 // JNI argument helpers
 // ---------------------------------------------------------------------------
 
-fn read_bytes(env: &mut JNIEnv, array: &JByteArray) -> Result<Vec<u8>> {
-    if array.is_null() {
-        bail!("byte array argument must not be null");
-    }
-    // jni 0.21 hands back signed bytes; JNI `byte` and Rust `u8` share bit patterns.
-    let signed = env
-        .convert_byte_array(array)
-        .context("failed to copy byte array from the JVM")?;
-    Ok(signed.into_iter().map(|value| value as u8).collect())
+fn read_bytes(env: &mut Env, array: &JByteArray) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; java_array_length(env, array)?];
+    copy_from_java_array(env, array, &mut bytes)?;
+    Ok(bytes)
 }
 
-fn read_string(env: &mut JNIEnv, value: &JString) -> Result<String> {
+fn read_string(env: &mut Env, value: &JString) -> Result<String> {
     if value.is_null() {
         bail!("string argument must not be null");
     }
-    let java_string = env
-        .get_string(value)
-        .context("failed to copy string from the JVM")?;
-    Ok(java_string.into())
+    value.try_to_string(env).context("failed to copy string from the JVM")
 }
 
-fn parse_fuel_limit(fuel_limit: jlong) -> Result<u64> {
-    u64::try_from(fuel_limit)
-        .ok()
-        .filter(|limit| *limit > 0)
-        .ok_or_else(|| anyhow!("fuelLimit must be a positive number of fuel units, got {fuel_limit}"))
+fn parse_fuel_limit(fuel_limit: jlong) -> u64 {
+    fuel_limit.max(0) as u64
 }
 
 fn parse_timeout_millis(timeout_millis: jlong) -> Result<u64> {
@@ -2218,22 +2458,19 @@ fn parse_max_module_bytes(max_module_bytes: jlong) -> Result<usize> {
 }
 
 fn read_string_element(
-    env: &mut JNIEnv,
-    array: &JObjectArray,
-    index: jsize,
+    env: &mut Env,
+    array: &JObjectArray<JString>,
+    index: usize,
     array_name: &str,
 ) -> Result<String> {
-    let element = env
-        .get_object_array_element(array, index)
-        .with_context(|| format!("failed to read {array_name}[{index}]"))?;
-    if element.is_null() {
+    let string = array.get_element(env, index)
+        .with_context(|| format!("failed to read {array_name}[{index}]"))?
+        .auto();
+    if string.is_null() {
         bail!("{array_name}[{index}] must not be null");
     }
-    let string = JString::from(element);
-    let value = env
-        .get_string(&string)
-        .with_context(|| format!("failed to copy {array_name}[{index}] from the JVM"))?;
-    Ok(value.into())
+    string.try_to_string(env)
+        .with_context(|| format!("failed to copy {array_name}[{index}] from the JVM"))
 }
 
 /// Reads the parallel `hostModules` / `hostNames` / `hostCallbacks` arrays into specs.
@@ -2241,84 +2478,111 @@ fn read_string_element(
 /// Each callback is pinned with a JNI global reference so it stays reachable for as long
 /// as the linker closure (and therefore the module instance) can invoke it.
 fn read_host_functions(
-    env: &mut JNIEnv,
-    modules: &JObjectArray,
-    names: &JObjectArray,
+    env: &mut Env,
+    modules: &JObjectArray<JString>,
+    names: &JObjectArray<JString>,
     kinds: &JIntArray,
     callbacks: &JObjectArray,
+    param_sigs: &JObjectArray<JString>,
+    result_sigs: &JObjectArray<JString>,
 ) -> Result<Vec<HostFunctionSpec>> {
-    if modules.is_null() || names.is_null() || kinds.is_null() || callbacks.is_null() {
+    if modules.is_null()
+        || names.is_null()
+        || kinds.is_null()
+        || callbacks.is_null()
+        || param_sigs.is_null()
+        || result_sigs.is_null()
+    {
         bail!(
-            "hostModules, hostNames, hostKinds and hostCallbacks must not be null (pass empty arrays when there are no host functions)"
+            "hostModules, hostNames, hostKinds, hostCallbacks, hostParamSigs and hostResultSigs must not be null (pass empty arrays when there are no host functions)"
         );
     }
-    let module_count = env
-        .get_array_length(modules)
+    let module_count = modules.len(env)
         .context("failed to read the hostModules length")? as usize;
-    let name_count = env
-        .get_array_length(names)
+    let name_count = names.len(env)
         .context("failed to read the hostNames length")? as usize;
-    let kind_count = env
-        .get_array_length(kinds)
+    let kind_count = kinds.len(env)
         .context("failed to read the hostKinds length")? as usize;
-    let callback_count = env
-        .get_array_length(callbacks)
+    let callback_count = callbacks.len(env)
         .context("failed to read the hostCallbacks length")? as usize;
-    if module_count != name_count || name_count != kind_count || kind_count != callback_count {
+    let param_sig_count = param_sigs.len(env)
+        .context("failed to read the hostParamSigs length")? as usize;
+    let result_sig_count = result_sigs.len(env)
+        .context("failed to read the hostResultSigs length")? as usize;
+    if module_count != name_count
+        || name_count != kind_count
+        || kind_count != callback_count
+        || callback_count != param_sig_count
+        || param_sig_count != result_sig_count
+    {
         bail!(
-            "hostModules, hostNames, hostKinds and hostCallbacks must have the same length (got {module_count}, {name_count}, {kind_count}, {callback_count})"
+            "host binding arrays must have the same length (got {module_count}, {name_count}, {kind_count}, {callback_count}, {param_sig_count}, {result_sig_count})"
         );
     }
     let mut kind_codes = vec![0 as jint; kind_count];
     if kind_count > 0 {
-        env.get_int_array_region(kinds, 0, &mut kind_codes)
+        kinds.get_region(env, 0, &mut kind_codes)
             .context("failed to read hostKinds")?;
     }
 
     let mut specs = Vec::with_capacity(module_count);
     for index in 0..module_count {
-        let index = jsize::try_from(index).context("too many host functions")?;
         let module = read_string_element(env, modules, index, "hostModules")?;
         let name = read_string_element(env, names, index, "hostNames")?;
-        let kind = HostFunctionKind::from_wire(kind_codes[index as usize])?;
-        let callback = env
-            .get_object_array_element(callbacks, index)
-            .with_context(|| format!("failed to read hostCallbacks[{index}]"))?;
+        let kind = HostFunctionKind::from_wire(kind_codes[index])?;
+        let callback = callbacks.get_element(env, index)
+            .with_context(|| format!("failed to read hostCallbacks[{index}]"))?
+            .auto();
         if callback.is_null() {
             bail!("hostCallbacks[{index}] must not be null");
         }
+        if !env.is_instance_of(&callback, metadata().host(kind).class())? {
+            bail!("hostCallbacks[{index}] does not implement the required host callback interface");
+        }
         let callback = env
-            .new_global_ref(&callback)
+            .new_global_ref(&*callback)
             .with_context(|| {
                 format!("failed to create a global reference for host function `{module}.{name}`")
             })?;
-        let context = if kind == HostFunctionKind::Int2IntWithMemory {
-            let context_class = env
-                .find_class("dev/wasmcore/WasmHostContext")
-                .context("failed to find dev.wasmcore.WasmHostContext")?;
-            let context_object = env
-                .new_object(context_class, "()V", &[])
+        let needs_context =
+            kind == HostFunctionKind::Int2IntWithMemory || kind == HostFunctionKind::Dynamic;
+        let context = if needs_context {
+            // SAFETY: WasmHostContext has a cached no-argument constructor.
+            let context_object = unsafe { metadata().host_context.construct(env, []) }
                 .with_context(|| {
                     format!("failed to create a WasmHostContext for host function `{module}.{name}`")
-                })?;
-            Some(env.new_global_ref(&context_object).with_context(|| {
+                })?
+                .auto();
+            Some(env.new_global_ref(&*context_object).with_context(|| {
                 format!("failed to pin the WasmHostContext for host function `{module}.{name}`")
             })?)
         } else {
             None
         };
+        let (param_types, result_types) = if kind == HostFunctionKind::Dynamic {
+            let p_sig = read_string_element(env, param_sigs, index, "hostParamSigs")?;
+            let r_sig = read_string_element(env, result_sigs, index, "hostResultSigs")?;
+            (
+                decode_val_types(&p_sig, MAX_DYNAMIC_PARAMS, "hostParamSigs")?,
+                decode_val_types(&r_sig, MAX_DYNAMIC_RESULTS, "hostResultSigs")?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         specs.push(HostFunctionSpec {
             module,
             name,
             kind,
-            callback,
-            context,
+            callback: Arc::new(callback),
+            context: context.map(Arc::new),
+            param_types,
+            result_types,
         });
     }
     Ok(specs)
 }
 
-fn direct_buffer_capacity(env: &JNIEnv, buffer: &JByteBuffer, label: &str) -> Result<usize> {
+fn direct_buffer_capacity(env: &Env, buffer: &JByteBuffer, label: &str) -> Result<usize> {
     if buffer.is_null() {
         bail!("{label} ByteBuffer must not be null");
     }
@@ -2327,7 +2591,7 @@ fn direct_buffer_capacity(env: &JNIEnv, buffer: &JByteBuffer, label: &str) -> Re
     })
 }
 
-fn direct_buffer_address(env: &JNIEnv, buffer: &JByteBuffer, label: &str) -> Result<usize> {
+fn direct_buffer_address(env: &Env, buffer: &JByteBuffer, label: &str) -> Result<usize> {
     env.get_direct_buffer_address(buffer)
         .map(|address| address as usize)
         .map_err(|_| {
@@ -2346,11 +2610,64 @@ fn buffer_region(label: &str, offset: jint, length: jint) -> Result<(usize, usiz
 /// Runs a byte-buffer export with the input read from and the output written to Java
 /// direct `ByteBuffer`s, using only the addresses returned by JNI (no intermediate
 /// `byte[]` copies).
+fn output_region(bytes: &[u8], capacity: usize) -> Result<()> {
+    if bytes.len() > capacity {
+        bail!(
+            "output buffer is too small: module returned {} bytes but the destination buffer has room for {capacity}",
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
+fn java_array_length(env: &Env, array: &JByteArray) -> Result<usize> {
+    if array.is_null() {
+        bail!("byte array argument must not be null");
+    }
+    Ok(array.len(env)? as usize)
+}
+
+// JNI byte and Rust u8 have identical size, alignment and valid bit patterns.
+fn copy_from_java_array(env: &Env, input: &JByteArray, destination: &mut [u8]) -> Result<()> {
+    if destination.is_empty() {
+        return Ok(());
+    }
+    let signed = unsafe {
+        std::slice::from_raw_parts_mut(destination.as_mut_ptr().cast(), destination.len())
+    };
+    input.get_region(env, 0, signed)
+        .context("failed to copy byte array from the JVM")
+}
+
+fn copy_to_java_array(env: &mut Env, bytes: &[u8]) -> Result<jbyteArray> {
+    let array = JByteArray::new(env, bytes.len()).context("failed to allocate output byte array")?;
+    if !bytes.is_empty() {
+        let signed = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) };
+        array.set_region(env, 0, signed)?;
+    }
+    Ok(array.into_raw())
+}
+
+fn call_bytes_array(
+    env: &mut Env,
+    handle: jlong,
+    target: FunctionTarget<'_>,
+    input: &JByteArray,
+) -> Result<jbyteArray> {
+    let length = java_array_length(env, input)?;
+    with_instance(handle, |instance| {
+        let output = instance.invoke_bytes(target, length, |destination| {
+            copy_from_java_array(env, input, destination)
+        })?;
+        copy_to_java_array(env, output)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn call_bytes_direct_impl(
-    env: &mut JNIEnv,
+    env: &mut Env,
     handle: i64,
-    func_name: &str,
+    target: FunctionTarget<'_>,
     input_buffer: &JByteBuffer,
     input_offset: jint,
     input_length: jint,
@@ -2363,6 +2680,10 @@ fn call_bytes_direct_impl(
 
     let input_capacity = direct_buffer_capacity(env, input_buffer, "input")?;
     let output_capacity = direct_buffer_capacity(env, output_buffer, "output")?;
+    // SAFETY: the argument is a ByteBuffer, a subclass of Buffer.
+    if unsafe { metadata().buffer_read_only.call(env, output_buffer, []) }?.z()? {
+        bail!("output ByteBuffer must be writable");
+    }
     let input_end = input_offset
         .checked_add(input_length)
         .context("input buffer range overflow")?;
@@ -2381,65 +2702,43 @@ fn call_bytes_direct_impl(
     }
 
     // A zero-length region never dereferences the pointer, which also keeps
-    // zero-capacity direct buffers (whose address may be null) working.
-    let input_address = if input_length == 0 {
+    // zero-capacity direct buffers (whose address may be null) working without
+    // forming a dangling non-null pointer from a non-zero offset.
+    let input_start = if input_length == 0 {
         0
     } else {
         direct_buffer_address(env, input_buffer, "input")?
+            .checked_add(input_offset)
+            .context("input buffer address overflow")?
     };
-    let output_address = if output_length == 0 {
+    let output_start = if output_length == 0 {
         0
     } else {
         direct_buffer_address(env, output_buffer, "output")?
-    };
-    let input_start = input_address
-        .checked_add(input_offset)
-        .context("input buffer address overflow")?;
-    let output_start = output_address
-        .checked_add(output_offset)
-        .context("output buffer address overflow")?;
-
-    // If the two regions overlap (for example the caller passes the same ByteBuffer for
-    // input and output), stage the input bytes first: Rust requires `&[u8]` and
-    // `&mut [u8]` to never alias. The guest already receives a copy in linear memory, so
-    // this only duplicates the host-side input for that call.
-    let overlaps = input_length > 0
-        && output_length > 0
-        && input_start < output_start + output_length
-        && output_start < input_start + input_length;
-
-    let written = if overlaps {
-        // SAFETY: Java guarantees the direct buffer memory at `input_start` is valid for
-        // `input_length` bytes for the duration of this native call.
-        let staged =
-            unsafe { std::slice::from_raw_parts(input_start as *const u8, input_length) }.to_vec();
-        // SAFETY: same guarantee for the output region; `staged` is a separate allocation,
-        // so this mutable slice no longer aliases any Rust reference.
-        let output =
-            unsafe { std::slice::from_raw_parts_mut(output_start as *mut u8, output_length) };
-        with_instance(handle, |instance| {
-            instance.call_bytes_into(func_name, &staged, output)
-        })?
-    } else {
-        // SAFETY: Java guarantees both direct buffer regions are valid for the duration of
-        // this native call, and the overlap check above proved they do not alias.
-        let input: &[u8] = if input_length == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(input_start as *const u8, input_length) }
-        };
-        // SAFETY: as above; distinct, non-overlapping region.
-        let output: &mut [u8] = if output_length == 0 {
-            &mut []
-        } else {
-            unsafe { std::slice::from_raw_parts_mut(output_start as *mut u8, output_length) }
-        };
-        with_instance(handle, |instance| {
-            instance.call_bytes_into(func_name, input, output)
-        })?
+            .checked_add(output_offset)
+            .context("output buffer address overflow")?
     };
 
-    jint::try_from(written).context("module output is too large for a Java int")
+    with_instance(handle, |instance| {
+        let output = instance.invoke_bytes(target, input_length, |destination| {
+            if !destination.is_empty() {
+                // The direct buffer is live for the JNI call. Read input before writing
+                // output so overlapping Java buffers need no staging allocation or aliases.
+                unsafe {
+                    std::ptr::copy(input_start as *const u8, destination.as_mut_ptr(), destination.len());
+                }
+            }
+            Ok(())
+        })?;
+        output_region(output, output_length)?;
+        if !output.is_empty() {
+            // The validated output region is live and writable for this JNI call.
+            unsafe {
+                std::ptr::copy(output.as_ptr(), output_start as *mut u8, output.len());
+            }
+        }
+        jint::try_from(output.len()).context("module output is too large for a Java int")
+    })
 }
 
 /// Encodes export/import metadata as `module\tname\tkind\tsignature` strings.
@@ -2456,10 +2755,8 @@ fn encode_externs(entries: &[ExternInfo]) -> Vec<String> {
 }
 
 /// Creates a Java `String[]` from Rust strings.
-fn java_string_array(env: &mut JNIEnv, lines: &[String]) -> Result<jobjectArray> {
-    let string_class = env
-        .find_class("java/lang/String")
-        .context("failed to find java.lang.String")?;
+fn java_string_array(env: &mut Env, lines: &[String]) -> Result<jobjectArray> {
+    let string_class = &*metadata().string;
     let array = env
         .new_object_array(lines.len() as jsize, string_class, JObject::null())
         .context("failed to allocate a Java String[]")?;
@@ -2467,136 +2764,78 @@ fn java_string_array(env: &mut JNIEnv, lines: &[String]) -> Result<jobjectArray>
         let text = env
             .new_string(line)
             .with_context(|| format!("failed to create Java string {index}"))?;
-        env.set_object_array_element(&array, index as jsize, &text)
+        let text = text.auto();
+        array.set_element(env, index, <JString as AsRef<JObject>>::as_ref(&text))
             .with_context(|| format!("failed to store Java string {index}"))?;
     }
     Ok(array.into_raw())
 }
 
-/// Reads the `Object[]` argument of `callGeneric` into Wasmtime values.
-///
-/// Accepted Java types: `Integer` (i32), `Long` (i64), `Float` (f32), `Double` (f64).
-fn read_generic_args(env: &mut JNIEnv, args: &JObjectArray) -> Result<Vec<Val>> {
+// SAFETY: the caller must check the object's class against the wrapper before calling.
+unsafe fn unbox_number(
+    env: &mut Env,
+    object: &JObject,
+    wrapper: &jni_metadata::BoxedNumber,
+) -> jni::errors::Result<Val> {
+    Ok(match unsafe { wrapper.unbox.call(env, object, []) }? {
+        JValueOwned::Int(value) => Val::I32(value),
+        JValueOwned::Long(value) => Val::I64(value),
+        JValueOwned::Float(value) => Val::F32(value.to_bits()),
+        JValueOwned::Double(value) => Val::F64(value.to_bits()),
+        _ => unreachable!("cached numeric accessor returns a number"),
+    })
+}
+
+/// Reads the numeric arguments of `callGeneric` into Wasmtime values.
+fn read_generic_args(env: &mut Env, args: &JObjectArray) -> Result<Vec<Val>> {
     if args.is_null() {
         bail!("args must not be null");
     }
-    let length = env
-        .get_array_length(args)
-        .context("failed to read the args length")?;
-    let integer_class = env
-        .find_class("java/lang/Integer")
-        .context("failed to find java.lang.Integer")?;
-    let long_class = env
-        .find_class("java/lang/Long")
-        .context("failed to find java.lang.Long")?;
-    let float_class = env
-        .find_class("java/lang/Float")
-        .context("failed to find java.lang.Float")?;
-    let double_class = env
-        .find_class("java/lang/Double")
-        .context("failed to find java.lang.Double")?;
-
-    let mut values = Vec::with_capacity(length.max(0) as usize);
+    let length = args.len(env).context("failed to read the args length")?;
+    let types = metadata();
+    let wrappers = [&types.integer, &types.long, &types.float, &types.double];
+    let mut values = Vec::with_capacity(length as usize);
     for index in 0..length {
-        let element = env
-            .get_object_array_element(args, index)
-            .with_context(|| format!("failed to read args[{index}]"))?;
+        let element = args.get_element(env, index)
+            .with_context(|| format!("failed to read args[{index}]"))?
+            .auto();
         if element.is_null() {
             bail!("argument {index} is null (expected Integer, Long, Float or Double)");
         }
-        let value = if env.is_instance_of(&element, &integer_class).unwrap_or(false) {
-            Val::I32(
-                env.call_method(&element, "intValue", "()I", &[])
-                    .with_context(|| format!("failed to unbox argument {index} as Integer"))?
-                    .i()
-                    .with_context(|| format!("argument {index} is not an Integer"))?,
-            )
-        } else if env.is_instance_of(&element, &long_class).unwrap_or(false) {
-            Val::I64(
-                env.call_method(&element, "longValue", "()J", &[])
-                    .with_context(|| format!("failed to unbox argument {index} as Long"))?
-                    .j()
-                    .with_context(|| format!("argument {index} is not a Long"))?,
-            )
-        } else if env.is_instance_of(&element, &float_class).unwrap_or(false) {
-            Val::F32(
-                env.call_method(&element, "floatValue", "()F", &[])
-                    .with_context(|| format!("failed to unbox argument {index} as Float"))?
-                    .f()
-                    .with_context(|| format!("argument {index} is not a Float"))?
-                    .to_bits(),
-            )
-        } else if env.is_instance_of(&element, &double_class).unwrap_or(false) {
-            Val::F64(
-                env.call_method(&element, "doubleValue", "()D", &[])
-                    .with_context(|| format!("failed to unbox argument {index} as Double"))?
-                    .d()
-                    .with_context(|| format!("argument {index} is not a Double"))?
-                    .to_bits(),
-            )
-        } else {
-            bail!("argument {index} has an unsupported type (expected Integer, Long, Float or Double)");
-        };
-        values.push(value);
+        let mut value = None;
+        for wrapper in wrappers {
+            if env.is_instance_of(&*element, wrapper.unbox.class())? {
+                // SAFETY: the wrapper class was checked, and unboxing takes no arguments.
+                value = Some(unsafe { unbox_number(env, &element, wrapper) }?);
+                break;
+            }
+        }
+        values.push(value.with_context(|| format!(
+            "argument {index} has an unsupported type (expected Integer, Long, Float or Double)"
+        ))?);
     }
     Ok(values)
 }
 
-/// Boxes Wasmtime result values into a Java `Object[]` (`Integer`, `Long`, `Float`, `Double`).
-fn box_java_results(env: &mut JNIEnv, results: &[Val]) -> Result<jobjectArray> {
-    let object_class = env
-        .find_class("java/lang/Object")
-        .context("failed to find java.lang.Object")?;
-    let integer_class = env
-        .find_class("java/lang/Integer")
-        .context("failed to find java.lang.Integer")?;
-    let long_class = env
-        .find_class("java/lang/Long")
-        .context("failed to find java.lang.Long")?;
-    let float_class = env
-        .find_class("java/lang/Float")
-        .context("failed to find java.lang.Float")?;
-    let double_class = env
-        .find_class("java/lang/Double")
-        .context("failed to find java.lang.Double")?;
-
-    let array = env
-        .new_object_array(results.len() as jsize, object_class, JObject::null())
-        .context("failed to allocate a Java Object[]")?;
+/// Boxes Wasmtime result values into a Java Object[].
+fn box_java_results<'local>(env: &mut Env<'local>, results: &[Val]) -> jni::errors::Result<JObjectArray<'local>> {
+    let types = metadata();
+    let object_class = &*types.object;
+    let array = env.new_object_array(results.len() as jsize, object_class, JObject::null())?;
     for (index, value) in results.iter().enumerate() {
-        let boxed: JObject = match value {
-            Val::I32(v) => env
-                .call_static_method(&integer_class, "valueOf", "(I)Ljava/lang/Integer;", &[JValue::Int(*v)])
-                .and_then(|value| value.l())
-                .with_context(|| format!("failed to box result {index} as Integer"))?,
-            Val::I64(v) => env
-                .call_static_method(&long_class, "valueOf", "(J)Ljava/lang/Long;", &[JValue::Long(*v)])
-                .and_then(|value| value.l())
-                .with_context(|| format!("failed to box result {index} as Long"))?,
-            Val::F32(bits) => env
-                .call_static_method(
-                    &float_class,
-                    "valueOf",
-                    "(F)Ljava/lang/Float;",
-                    &[JValue::Float(f32::from_bits(*bits))],
-                )
-                .and_then(|value| value.l())
-                .with_context(|| format!("failed to box result {index} as Float"))?,
-            Val::F64(bits) => env
-                .call_static_method(
-                    &double_class,
-                    "valueOf",
-                    "(D)Ljava/lang/Double;",
-                    &[JValue::Double(f64::from_bits(*bits))],
-                )
-                .and_then(|value| value.l())
-                .with_context(|| format!("failed to box result {index} as Double"))?,
-            other => bail!("unsupported result value type: {other:?}"),
+        let (wrapper, value) = match value {
+            Val::I32(value) => (&types.integer, JValue::Int(*value)),
+            Val::I64(value) => (&types.long, JValue::Long(*value)),
+            Val::F32(bits) => (&types.float, JValue::Float(f32::from_bits(*bits))),
+            Val::F64(bits) => (&types.double, JValue::Double(f64::from_bits(*bits))),
+            other => return Err(jni::errors::Error::ParseFailed(format!("unsupported result value type: {other:?}"))),
         };
-        env.set_object_array_element(&array, index as jsize, &boxed)
-            .with_context(|| format!("failed to store result {index}"))?;
+        // SAFETY: each wrapper is paired with its cached valueOf parameter type.
+        let boxed = unsafe { wrapper.box_value(env, value) }?;
+        let boxed = boxed.auto();
+        array.set_element(env, index, &*boxed)?;
     }
-    Ok(array.into_raw())
+    Ok(array)
 }
 
 // ---------------------------------------------------------------------------
@@ -2610,16 +2849,42 @@ fn box_java_results(env: &mut JNIEnv, results: &[Val]) -> Result<jobjectArray> {
 /// `static native long load(byte[] wasmBytes, long fuelLimit, long timeoutMillis,
 /// long memoryLimitBytes, long maxModuleBytes, String[] hostModules, String[] hostNames,
 /// Object[] hostCallbacks)`
+fn read_optional_global_ref(env: &mut Env, obj: &JObject, label: &str) -> Result<Option<Arc<GlobalObject>>> {
+    if obj.is_null() {
+        return Ok(None);
+    }
+    if !env.is_instance_of(obj, metadata().consumer_accept.class())? {
+        bail!("{label} must implement java.util.function.Consumer");
+    }
+    let gref = env
+        .new_global_ref(obj)
+        .with_context(|| format!("failed to create a global reference for {label}"))?;
+    Ok(Some(Arc::new(gref)))
+}
+
+fn read_optional_cache_dir(env: &mut Env, cache_dir: &JString) -> Result<Option<std::path::PathBuf>> {
+    if cache_dir.is_null() {
+        return Ok(None);
+    }
+    let path_str = read_string(env, cache_dir)?;
+    if path_str.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(std::path::PathBuf::from(path_str)))
+}
+
 fn read_wasi_config(
-    env: &mut JNIEnv,
+    env: &mut Env,
     enabled: jboolean,
-    args: &JObjectArray,
-    env_keys: &JObjectArray,
-    env_values: &JObjectArray,
+    args: &JObjectArray<JString>,
+    env_keys: &JObjectArray<JString>,
+    env_values: &JObjectArray<JString>,
     capture_output: jboolean,
     max_output_bytes: jint,
     allow_clock: jboolean,
     allow_random: jboolean,
+    on_stdout: &JObject,
+    on_stderr: &JObject,
 ) -> Result<Option<WasiConfig>> {
     if enabled == JNI_FALSE {
         return Ok(None);
@@ -2629,8 +2894,7 @@ fn read_wasi_config(
 
     let mut parsed_args = Vec::new();
     if !args.is_null() {
-        let len = env
-            .get_array_length(args)
+        let len = args.len(env)
             .context("failed to read wasiArgs length")?;
         parsed_args.reserve(len as usize);
         for index in 0..len {
@@ -2643,11 +2907,9 @@ fn read_wasi_config(
         if env_keys.is_null() || env_values.is_null() {
             bail!("wasiEnvKeys and wasiEnvValues must both be null or both be non-null");
         }
-        let key_len = env
-            .get_array_length(env_keys)
+        let key_len = env_keys.len(env)
             .context("failed to read wasiEnvKeys length")?;
-        let val_len = env
-            .get_array_length(env_values)
+        let val_len = env_values.len(env)
             .context("failed to read wasiEnvValues length")?;
         if key_len != val_len {
             bail!(
@@ -2665,6 +2927,9 @@ fn read_wasi_config(
         }
     }
 
+    let stdout_cb = read_optional_global_ref(env, on_stdout, "wasiOnStdout")?;
+    let stderr_cb = read_optional_global_ref(env, on_stderr, "wasiOnStderr")?;
+
     Ok(Some(WasiConfig {
         args: parsed_args,
         env: parsed_env,
@@ -2672,41 +2937,53 @@ fn read_wasi_config(
         max_output_bytes: max_output,
         allow_clock: allow_clock != JNI_FALSE,
         allow_random: allow_random != JNI_FALSE,
+        on_stdout: stdout_cb,
+        on_stderr: stderr_cb,
     }))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_load<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     wasm_bytes: JByteArray<'local>,
     fuel_limit: jlong,
     timeout_millis: jlong,
     memory_limit_bytes: jlong,
     max_module_bytes: jlong,
-    host_modules: JObjectArray<'local>,
-    host_names: JObjectArray<'local>,
+    host_modules: JObjectArray<'local, JString<'local>>,
+    host_names: JObjectArray<'local, JString<'local>>,
     host_kinds: JIntArray<'local>,
     host_callbacks: JObjectArray<'local>,
+    host_param_sigs: JObjectArray<'local, JString<'local>>,
+    host_result_sigs: JObjectArray<'local, JString<'local>>,
     wasi_enabled: jboolean,
-    wasi_args: JObjectArray<'local>,
-    wasi_env_keys: JObjectArray<'local>,
-    wasi_env_values: JObjectArray<'local>,
+    wasi_args: JObjectArray<'local, JString<'local>>,
+    wasi_env_keys: JObjectArray<'local, JString<'local>>,
+    wasi_env_values: JObjectArray<'local, JString<'local>>,
     wasi_capture_output: jboolean,
     wasi_max_output_bytes: jint,
     wasi_allow_clock: jboolean,
     wasi_allow_random: jboolean,
+    wasi_on_stdout: JObject<'local>,
+    wasi_on_stderr: JObject<'local>,
+    cache_dir: JString<'local>,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
-        // Capture the JavaVM before any host closure can run.
-        let _ = java_vm(env)?;
         let bytes = read_bytes(env, &wasm_bytes)?;
-        let fuel_limit = parse_fuel_limit(fuel_limit)?;
+        let fuel_limit = parse_fuel_limit(fuel_limit);
         let timeout_ms = parse_timeout_millis(timeout_millis)?;
         let memory_limit = parse_memory_limit(memory_limit_bytes)?;
         let max_module_bytes = parse_max_module_bytes(max_module_bytes)?;
-        let host_functions =
-            read_host_functions(env, &host_modules, &host_names, &host_kinds, &host_callbacks)?;
+        let host_functions = read_host_functions(
+            env,
+            &host_modules,
+            &host_names,
+            &host_kinds,
+            &host_callbacks,
+            &host_param_sigs,
+            &host_result_sigs,
+        )?;
         let wasi_config = read_wasi_config(
             env,
             wasi_enabled,
@@ -2717,7 +2994,10 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_load<'local>(
             wasi_max_output_bytes,
             wasi_allow_clock,
             wasi_allow_random,
+            &wasi_on_stdout,
+            &wasi_on_stderr,
         )?;
+        let cache_path = read_optional_cache_dir(env, &cache_dir)?;
         load_impl(
             &bytes,
             fuel_limit,
@@ -2726,6 +3006,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_load<'local>(
             max_module_bytes,
             &host_functions,
             wasi_config.as_ref(),
+            cache_path.as_deref(),
         )
     })
 }
@@ -2733,7 +3014,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_load<'local>(
 /// `static native boolean reload(...)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     wasm_bytes: JByteArray<'local>,
@@ -2741,28 +3022,39 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
     timeout_millis: jlong,
     memory_limit_bytes: jlong,
     max_module_bytes: jlong,
-    host_modules: JObjectArray<'local>,
-    host_names: JObjectArray<'local>,
+    host_modules: JObjectArray<'local, JString<'local>>,
+    host_names: JObjectArray<'local, JString<'local>>,
     host_kinds: JIntArray<'local>,
     host_callbacks: JObjectArray<'local>,
+    host_param_sigs: JObjectArray<'local, JString<'local>>,
+    host_result_sigs: JObjectArray<'local, JString<'local>>,
     wasi_enabled: jboolean,
-    wasi_args: JObjectArray<'local>,
-    wasi_env_keys: JObjectArray<'local>,
-    wasi_env_values: JObjectArray<'local>,
+    wasi_args: JObjectArray<'local, JString<'local>>,
+    wasi_env_keys: JObjectArray<'local, JString<'local>>,
+    wasi_env_values: JObjectArray<'local, JString<'local>>,
     wasi_capture_output: jboolean,
     wasi_max_output_bytes: jint,
     wasi_allow_clock: jboolean,
     wasi_allow_random: jboolean,
+    wasi_on_stdout: JObject<'local>,
+    wasi_on_stderr: JObject<'local>,
+    cache_dir: JString<'local>,
 ) -> jboolean {
     jni_guard(&mut env, JNI_FALSE, |env| {
-        let _ = java_vm(env)?;
         let bytes = read_bytes(env, &wasm_bytes)?;
-        let fuel_limit = parse_fuel_limit(fuel_limit)?;
+        let fuel_limit = parse_fuel_limit(fuel_limit);
         let timeout_ms = parse_timeout_millis(timeout_millis)?;
         let memory_limit = parse_memory_limit(memory_limit_bytes)?;
         let max_module_bytes = parse_max_module_bytes(max_module_bytes)?;
-        let host_functions =
-            read_host_functions(env, &host_modules, &host_names, &host_kinds, &host_callbacks)?;
+        let host_functions = read_host_functions(
+            env,
+            &host_modules,
+            &host_names,
+            &host_kinds,
+            &host_callbacks,
+            &host_param_sigs,
+            &host_result_sigs,
+        )?;
         let wasi_config = read_wasi_config(
             env,
             wasi_enabled,
@@ -2773,7 +3065,10 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
             wasi_max_output_bytes,
             wasi_allow_clock,
             wasi_allow_random,
+            &wasi_on_stdout,
+            &wasi_on_stderr,
         )?;
+        let cache_path = read_optional_cache_dir(env, &cache_dir)?;
         Ok(
             if reload_impl(
                 handle,
@@ -2784,6 +3079,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
                 max_module_bytes,
                 &host_functions,
                 wasi_config.as_ref(),
+                cache_path.as_deref(),
             )? {
                 JNI_TRUE
             } else {
@@ -2793,52 +3089,62 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
     })
 }
 
-/// `static native long compile(byte[] wasmBytes, long maxModuleBytes)`
+/// `static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_compile<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     wasm_bytes: JByteArray<'local>,
     max_module_bytes: jlong,
+    cache_dir: JString<'local>,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
         let bytes = read_bytes(env, &wasm_bytes)?;
         let max_module_bytes = parse_max_module_bytes(max_module_bytes)?;
-        compile_impl(&bytes, max_module_bytes)
+        let cache_path = read_optional_cache_dir(env, &cache_dir)?;
+        compile_impl(&bytes, max_module_bytes, cache_path.as_deref())
     })
 }
 
-/// `static native long instantiateCompiled(long compiledHandle, long fuelLimit,
-/// long timeoutMillis, long memoryLimitBytes, String[] hostModules, String[] hostNames,
-/// Object[] hostCallbacks)`
+/// `static native long instantiateCompiled(...)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_instantiateCompiled<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     compiled_handle: jlong,
     fuel_limit: jlong,
     timeout_millis: jlong,
     memory_limit_bytes: jlong,
-    host_modules: JObjectArray<'local>,
-    host_names: JObjectArray<'local>,
+    host_modules: JObjectArray<'local, JString<'local>>,
+    host_names: JObjectArray<'local, JString<'local>>,
     host_kinds: JIntArray<'local>,
     host_callbacks: JObjectArray<'local>,
+    host_param_sigs: JObjectArray<'local, JString<'local>>,
+    host_result_sigs: JObjectArray<'local, JString<'local>>,
     wasi_enabled: jboolean,
-    wasi_args: JObjectArray<'local>,
-    wasi_env_keys: JObjectArray<'local>,
-    wasi_env_values: JObjectArray<'local>,
+    wasi_args: JObjectArray<'local, JString<'local>>,
+    wasi_env_keys: JObjectArray<'local, JString<'local>>,
+    wasi_env_values: JObjectArray<'local, JString<'local>>,
     wasi_capture_output: jboolean,
     wasi_max_output_bytes: jint,
     wasi_allow_clock: jboolean,
     wasi_allow_random: jboolean,
+    wasi_on_stdout: JObject<'local>,
+    wasi_on_stderr: JObject<'local>,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
-        let _ = java_vm(env)?;
-        let fuel_limit = parse_fuel_limit(fuel_limit)?;
+        let fuel_limit = parse_fuel_limit(fuel_limit);
         let timeout_ms = parse_timeout_millis(timeout_millis)?;
         let memory_limit = parse_memory_limit(memory_limit_bytes)?;
-        let host_functions =
-            read_host_functions(env, &host_modules, &host_names, &host_kinds, &host_callbacks)?;
+        let host_functions = read_host_functions(
+            env,
+            &host_modules,
+            &host_names,
+            &host_kinds,
+            &host_callbacks,
+            &host_param_sigs,
+            &host_result_sigs,
+        )?;
         let wasi_config = read_wasi_config(
             env,
             wasi_enabled,
@@ -2849,6 +3155,8 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_instantiateComp
             wasi_max_output_bytes,
             wasi_allow_clock,
             wasi_allow_random,
+            &wasi_on_stdout,
+            &wasi_on_stderr,
         )?;
         instantiate_compiled_impl(
             compiled_handle,
@@ -2861,10 +3169,23 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_instantiateComp
     })
 }
 
+/// `static native long lastConsumedFuel(long handle)`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_lastConsumedFuel<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    jni_guard(&mut env, 0, |_env| {
+        let consumed = last_consumed_fuel_impl(handle)?;
+        Ok(jlong::try_from(consumed).unwrap_or(jlong::MAX))
+    })
+}
+
 /// `static native byte[] drainStdout(long handle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_drainStdout<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
 ) -> jbyteArray {
@@ -2880,7 +3201,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_drainStdout<'lo
 /// `static native byte[] drainStderr(long handle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_drainStderr<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
 ) -> jbyteArray {
@@ -2896,7 +3217,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_drainStderr<'lo
 /// `static native void releaseCompiled(long compiledHandle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_releaseCompiled<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     compiled_handle: jlong,
 ) {
@@ -2909,7 +3230,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_releaseCompiled
 /// `static native void unload(long handle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_unload<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
 ) {
@@ -2922,7 +3243,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_unload<'local>(
 /// `static native boolean cancel(long handle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_cancel<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
 ) -> jboolean {
@@ -2935,10 +3256,63 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_cancel<'local>(
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_resolveFunction<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    name: JString<'local>,
+) -> jlong {
+    jni_guard(&mut env, 0, |env| {
+        let name = read_string(env, &name)?;
+        with_instance(handle, |instance| instance.resolve_function(name))
+    })
+}
+
+// Each generated JNI entry takes primitives and selects the prevalidated TypedFunc.
+macro_rules! resolved_primitive_call {
+    ($symbol:ident, $variant:ident, ($($arg:ident: $ty:ty),*) => $args:expr, $ret:ty, $error:expr) => {
+        #[unsafe(no_mangle)]
+        pub extern "system" fn $symbol<'local>(
+            mut env: EnvUnowned<'local>,
+            _class: JClass<'local>,
+            handle: jlong,
+            id: jlong,
+            $($arg: $ty,)*
+        ) -> $ret {
+            jni_guard(&mut env, $error, |_| with_instance(handle, |instance| {
+                let entry = instance.resolved_function(id)?;
+                let ResolvedCall::$variant(func) = &entry.call else {
+                    bail!("incompatible resolved call signature for {:?}", entry.name);
+                };
+                let func = func.clone();
+                instance.prepare_call(true)?;
+                let result = from_wasmtime(func.call(&mut instance.store, $args));
+                instance.record_consumed_fuel();
+                result.map_err(|error| {
+                    let name = &instance.resolved[id as u32 as usize].name;
+                    instance.classify_call_error(name, error)
+                })
+            }))
+        }
+    };
+}
+
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callVoidById, Void, () => (), (), ());
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callInt0ById, Int0, () => (), jint, 0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callInt1ById, Int1, (a: jint) => a, jint, 0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callIntById, Int2, (a: jint, b: jint) => (a, b), jint, 0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callLong0ById, Long0, () => (), jlong, 0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callLong1ById, Long1, (a: jlong) => a, jlong, 0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callLongById, Long2, (a: jlong, b: jlong) => (a, b), jlong, 0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callDouble0ById, Double0, () => (), jdouble, 0.0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callDouble1ById, Double1, (a: jdouble) => a, jdouble, 0.0);
+resolved_primitive_call!(Java_dev_wasmcore_internal_NativeBindings_callDoubleById, Double2, (a: jdouble, b: jdouble) => (a, b), jdouble, 0.0);
+
 /// `static native int callInt(long handle, String funcName, int a, int b)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callInt<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -2954,7 +3328,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callInt<'local>
 /// `static native int callInt0(long handle, String funcName)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callInt0<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -2968,7 +3342,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callInt0<'local
 /// `static native int callInt1(long handle, String funcName, int a)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callInt1<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -2983,7 +3357,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callInt1<'local
 /// `static native void callVoid(long handle, String funcName)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callVoid<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -2997,7 +3371,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callVoid<'local
 /// `static native long callLong0(long handle, String funcName)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callLong0<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3011,7 +3385,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callLong0<'loca
 /// `static native long callLong1(long handle, String funcName, long a)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callLong1<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3026,7 +3400,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callLong1<'loca
 /// `static native double callDouble0(long handle, String funcName)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callDouble0<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3040,7 +3414,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callDouble0<'lo
 /// `static native double callDouble1(long handle, String funcName, double a)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callDouble1<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3055,7 +3429,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callDouble1<'lo
 /// `static native long callLong(long handle, String funcName, long a, long b)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callLong<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3071,7 +3445,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callLong<'local
 /// `static native double callDouble(long handle, String funcName, double a, double b)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callDouble<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3087,7 +3461,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callDouble<'loc
 /// `static native Object[] callGeneric(long handle, String funcName, Object[] args)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callGeneric<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3097,14 +3471,14 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callGeneric<'lo
         let func_name = read_string(env, &func_name)?;
         let args = read_generic_args(env, &args)?;
         let results = call_generic_impl(handle, &func_name, &args)?;
-        box_java_results(env, &results)
+        Ok(box_java_results(env, &results)?.into_raw())
     })
 }
 
 /// `static native String[] exports(long handle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_exports<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
 ) -> jobjectArray {
@@ -3117,7 +3491,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_exports<'local>
 /// `static native String[] imports(long handle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_imports<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
 ) -> jobjectArray {
@@ -3130,7 +3504,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_imports<'local>
 /// `static native boolean hasExport(long handle, String name)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hasExport<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     name: JString<'local>,
@@ -3148,40 +3522,38 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hasExport<'loca
 /// `static native byte[] readMemory(long handle, int offset, int length)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_readMemory<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     offset: jint,
     length: jint,
 ) -> jbyteArray {
     jni_guard(&mut env, std::ptr::null_mut(), |env| {
-        let bytes = read_memory_impl(handle, offset, length)?;
-        let array = env
-            .byte_array_from_slice(&bytes)
-            .context("failed to copy memory bytes into the JVM")?;
-        Ok(array.into_raw())
+        with_instance(handle, |instance| copy_to_java_array(env, instance.read_memory(offset, length)?))
     })
 }
 
 /// `static native void writeMemory(long handle, int offset, byte[] data)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_writeMemory<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     offset: jint,
     data: JByteArray<'local>,
 ) {
     jni_guard(&mut env, (), |env| {
-        let bytes = read_bytes(env, &data)?;
-        write_memory_impl(handle, offset, &bytes)
+        let length = java_array_length(env, &data)?;
+        with_instance(handle, |instance| {
+            copy_from_java_array(env, &data, instance.write_memory(offset, length)?)
+        })
     })
 }
 
 /// `static native long memorySize(long handle)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_memorySize<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
 ) -> jlong {
@@ -3194,7 +3566,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_memorySize<'loc
 /// `static native int allocate(long handle, int size)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_allocate<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     size: jint,
@@ -3205,7 +3577,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_allocate<'local
 /// `static native byte[] callBytes(long handle, String funcName, byte[] input)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytes<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3213,14 +3585,20 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytes<'loca
 ) -> jbyteArray {
     jni_guard(&mut env, std::ptr::null_mut(), |env| {
         let func_name = read_string(env, &func_name)?;
-        let input = read_bytes(env, &input)?;
-        let output = call_bytes_impl(handle, &func_name, &input)?;
-        let array = env
-            .byte_array_from_slice(&output)
-            .context("failed to copy result byte array into the JVM")?;
-        // `into_raw` releases the local reference wrapper without deleting the local
-        // reference; ownership of that reference passes to the JVM as the return value.
-        Ok(array.into_raw())
+        call_bytes_array(env, handle, FunctionTarget::Name(&func_name), &input)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytesById<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    id: jlong,
+    input: JByteArray<'local>,
+) -> jbyteArray {
+    jni_guard(&mut env, std::ptr::null_mut(), |env| {
+        call_bytes_array(env, handle, FunctionTarget::Id(id), &input)
     })
 }
 
@@ -3228,7 +3606,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytes<'loca
 /// int inputOffset, int inputLength, ByteBuffer output, int outputOffset, int outputLength)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytesDirect<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     func_name: JString<'local>,
@@ -3244,7 +3622,35 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytesDirect
         call_bytes_direct_impl(
             env,
             handle,
-            &func_name,
+            FunctionTarget::Name(&func_name),
+            &input_buffer,
+            input_offset,
+            input_length,
+            &output_buffer,
+            output_offset,
+            output_length,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytesDirectById<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    id: jlong,
+    input_buffer: JByteBuffer<'local>,
+    input_offset: jint,
+    input_length: jint,
+    output_buffer: JByteBuffer<'local>,
+    output_offset: jint,
+    output_length: jint,
+) -> jint {
+    jni_guard(&mut env, 0, |env| {
+        call_bytes_direct_impl(
+            env,
+            handle,
+            FunctionTarget::Id(id),
             &input_buffer,
             input_offset,
             input_length,
@@ -3260,17 +3666,13 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytesDirect
 /// Used by `dev.wasmcore.WasmHostContext` from inside a memory-aware host callback.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hostReadMemory<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     offset: jint,
     length: jint,
 ) -> jbyteArray {
     jni_guard(&mut env, std::ptr::null_mut(), |env| {
-        let bytes = host_read_memory_impl(offset, length)?;
-        let array = env
-            .byte_array_from_slice(&bytes)
-            .context("failed to copy host memory bytes into the JVM")?;
-        Ok(array.into_raw())
+        with_host_memory_view(|memory| copy_to_java_array(env, read_memory_region(memory, offset, length)?))
     })
 }
 
@@ -3279,14 +3681,48 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hostReadMemory<
 /// Used by `dev.wasmcore.WasmHostContext` from inside a memory-aware host callback.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hostWriteMemory<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     offset: jint,
     data: JByteArray<'local>,
 ) {
     jni_guard(&mut env, (), |env| {
-        let bytes = read_bytes(env, &data)?;
-        host_write_memory_impl(offset, &bytes)
+        let length = java_array_length(env, &data)?;
+        with_host_memory_view(|memory| {
+            copy_from_java_array(env, &data, write_memory_region(memory, offset, length)?)
+        })
+    })
+}
+
+/// Extracts the Wasmtime crate version from `Cargo.toml` at compile time.
+fn wasmtime_version() -> &'static str {
+    let manifest = include_str!("../Cargo.toml");
+    let line = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("wasmtime"))
+        .unwrap_or("");
+    if let Some(rest) = line.split("version").nth(1) {
+        if let Some(start) = rest.find('"') {
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find('"') {
+                return &after[..end];
+            }
+        }
+    }
+    "unknown"
+}
+
+/// `static native String wasmtimeVersion()`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_wasmtimeVersion<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    jni_guard(&mut env, std::ptr::null_mut(), |env| {
+        Ok(env
+            .new_string(wasmtime_version())
+            .context("failed to allocate Wasmtime version string")?
+            .into_raw())
     })
 }
 
@@ -3295,7 +3731,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hostWriteMemory
 /// Used by `dev.wasmcore.WasmHostContext` from inside a memory-aware host callback.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hostMemorySize<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jlong {
     jni_guard(&mut env, 0, |_env| {
@@ -3425,6 +3861,7 @@ mod tests {
             DEFAULT_MAX_MODULE_BYTES,
             &[],
             None,
+            None,
         )
         .expect("module should load")
     }
@@ -3482,6 +3919,7 @@ mod tests {
             DEFAULT_MAX_MODULE_BYTES,
             &[],
             None,
+            None,
         )
         .unwrap());
         assert_eq!(call_int_impl(handle, "add", 1, 2).unwrap(), 103);
@@ -3496,6 +3934,7 @@ mod tests {
             DEFAULT_MEMORY_LIMIT_BYTES,
             DEFAULT_MAX_MODULE_BYTES,
             &[],
+            None,
             None,
         )
         .unwrap_err();
@@ -3513,6 +3952,7 @@ mod tests {
             DEFAULT_MEMORY_LIMIT_BYTES,
             DEFAULT_MAX_MODULE_BYTES,
             &[],
+            None,
             None,
         )
         .unwrap());
@@ -3559,7 +3999,7 @@ mod tests {
 
     #[test]
     fn custom_fuel_limit_is_applied_and_reported() {
-        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None)
+        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
             .unwrap();
         let error = call_int_impl(handle, "spin", 0, 0).unwrap_err();
         let fuel = error.downcast_ref::<FuelExhausted>().unwrap();
@@ -3570,16 +4010,56 @@ mod tests {
         assert_eq!(call_long_impl(handle, "mul64", 6, 7).unwrap(), 42);
         unload_impl(handle);
 
-        // A zero budget is rejected before instantiation.
-        let error = load_impl(TYPED_WAT.as_bytes(), 0, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None).unwrap_err();
-        assert!(error.downcast_ref::<LoadFailure>().is_some(), "{error:#}");
-        assert!(format!("{error:#}").contains("fuelLimit"), "{error:#}");
+    }
+
+    #[test]
+    fn unlimited_instances_use_a_matching_engine_without_fuel() {
+        let bytes = TYPED_WAT.as_bytes();
+        let compiled = compile_impl(bytes, DEFAULT_MAX_MODULE_BYTES, None).unwrap();
+        let handle = instantiate_compiled_impl(compiled, 0, 60, DEFAULT_MEMORY_LIMIT_BYTES, &[], None)
+            .unwrap();
+        release_compiled_impl(compiled);
+        with_instance(handle, |instance| {
+            assert!(Engine::same(instance.store.engine(), engine_for(0)?));
+            assert!(!Engine::same(instance.store.engine(), engine()?));
+            assert!(instance.store.get_fuel().is_err());
+            Ok(())
+        }).unwrap();
+        assert_eq!(call_long_impl(handle, "mul64", 6, 7).unwrap(), 42);
+        assert_eq!(last_consumed_fuel_impl(handle).unwrap(), 0);
+        assert!(call_int_impl(handle, "spin", 0, 0).unwrap_err().is::<CallTimeout>());
+        assert!(reload_impl(handle, bytes, 1, 0, DEFAULT_MEMORY_LIMIT_BYTES,
+            DEFAULT_MAX_MODULE_BYTES, &[], None, None).unwrap_err().is::<LoadFailure>());
+        assert_eq!(call_long_impl(handle, "mul64", 6, 7).unwrap(), 42);
+        unload_impl(handle);
+    }
+
+    #[test]
+    fn resolved_slots_are_reused_within_a_generation() {
+        let bytes = TYPED_WAT.as_bytes();
+        let handle = load(bytes);
+        let id = with_instance(handle, |instance| {
+            let id = instance.resolve_function("mul64".to_owned())?;
+            assert_eq!(instance.resolve_function("mul64".to_owned())?, id);
+            assert!(matches!(instance.resolved_function(id)?.call, ResolvedCall::Long2(_)));
+            Ok(id)
+        }).unwrap();
+        assert!(reload_impl(handle, bytes, DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES,
+            DEFAULT_MAX_MODULE_BYTES, &[], None, None).unwrap());
+        with_instance(handle, |instance| {
+            let new_id = instance.resolve_function("mul64".to_owned())?;
+            assert_eq!(new_id as u32, id as u32);
+            assert_ne!(new_id, id);
+            assert!(instance.resolved_function(id).is_err());
+            Ok(())
+        }).unwrap();
+        unload_impl(handle);
     }
 
     #[test]
     fn wall_clock_timeout_interrupts_runaway_guests() {
         // Huge fuel budget so that only the wall-clock timeout can stop the loop.
-        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 120, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None)
+        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 120, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
             .unwrap();
         let started = Instant::now();
         let error = call_int_impl(handle, "spin", 0, 0).unwrap_err();
@@ -3600,7 +4080,7 @@ mod tests {
 
     #[test]
     fn cancel_interrupts_a_call_from_another_thread() {
-        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None)
+        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
             .unwrap();
         let worker = std::thread::spawn(move || call_int_impl(handle, "spin", 0, 0));
 
@@ -3623,7 +4103,7 @@ mod tests {
     #[test]
     fn memory_limit_is_enforced_on_growth_and_instantiation() {
         // One page (64 KiB) allowed: growing by one page must fail, memory stays at 1 page.
-        let handle = load_impl(MEMORY_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None)
+        let handle = load_impl(MEMORY_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
             .unwrap();
         assert_eq!(call_int_impl(handle, "pages", 0, 0).unwrap(), 1);
         let error = call_int_impl(handle, "grow", 1, 0).unwrap_err();
@@ -3647,7 +4127,7 @@ mod tests {
 
         // A module whose *initial* memory exceeds the limit fails to instantiate.
         let two_pages = r#"(module (memory (export "memory") 2))"#;
-        let error = load_impl(two_pages.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None).unwrap_err();
+        let error = load_impl(two_pages.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None, None).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some(), "{error:#}");
         assert!(format!("{error:#}").contains("instantiate WebAssembly module"), "{error:#}");
     }
@@ -3685,7 +4165,7 @@ mod tests {
 
     #[test]
     fn invalid_wasm_is_rejected_as_a_load_failure() {
-        let error = load_impl(b"\0asm not really", DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None)
+        let error = load_impl(b"\0asm not really", DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
             .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{error:#}").contains("compile WebAssembly module"), "{error:#}");
@@ -3755,12 +4235,40 @@ mod tests {
 
     #[test]
     fn modules_with_imports_need_host_functions() {
-        let error = load_impl(IMPORT_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None)
+        let error = load_impl(IMPORT_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
             .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some(), "{error:#}");
         let message = format!("{error:#}");
         assert!(message.contains("instantiate WebAssembly module"), "{message}");
         assert!(message.contains("host_add"), "{message}");
+    }
+
+    #[test]
+    fn missing_wasi_import_includes_actionable_hint() {
+        let wasi_wat = r#"(module
+            (import "wasi_snapshot_preview1" "sched_yield" (func $y (result i32)))
+            (func (export "run") (result i32) call $y))"#;
+        let error = load_impl(
+            wasi_wat.as_bytes(),
+            DEFAULT_FUEL_PER_CALL,
+            0,
+            DEFAULT_MEMORY_LIMIT_BYTES,
+            DEFAULT_MAX_MODULE_BYTES,
+            &[],
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<LoadFailure>().is_some(), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains("wasi_snapshot_preview1"), "{message}");
+        assert!(message.contains("withWasi(WasiOptions.defaults())"), "{message}");
+    }
+
+    #[test]
+    fn wasmtime_version_is_non_empty() {
+        let v = wasmtime_version();
+        assert!(!v.is_empty() && v != "unknown", "unexpected version: {v}");
     }
 
     #[test]
@@ -3875,7 +4383,7 @@ mod tests {
 
     #[test]
     fn compiled_modules_can_be_instantiated_many_times() {
-        let compiled = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES).unwrap();
+        let compiled = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None).unwrap();
         assert!(compiled > 0);
 
         let first = instantiate_compiled_impl(
@@ -3922,15 +4430,15 @@ mod tests {
         unload_impl(second);
 
         // Invalid wasm is rejected at compile time as a load failure; valid handles release cleanly.
-        let error = compile_impl(b"not wasm", DEFAULT_MAX_MODULE_BYTES).unwrap_err();
+        let error = compile_impl(b"not wasm", DEFAULT_MAX_MODULE_BYTES, None).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
-        let valid = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES).unwrap();
+        let valid = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None).unwrap();
         release_compiled_impl(valid);
     }
 
     #[test]
     fn max_module_bytes_is_enforced_at_compile_time() {
-        let error = compile_impl(ADD_WAT.as_bytes(), 8).unwrap_err();
+        let error = compile_impl(ADD_WAT.as_bytes(), 8, None).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{:#}", error).contains("too large"), "{error:#}");
 
@@ -3942,12 +4450,13 @@ mod tests {
             8,
             &[],
             None,
+            None,
         )
         .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{:#}", error).contains("too large"), "{error:#}");
 
-        let compiled = compile_impl(ADD_WAT.as_bytes(), 1024).unwrap();
+        let compiled = compile_impl(ADD_WAT.as_bytes(), 1024, None).unwrap();
         release_compiled_impl(compiled);
         let loaded = load_impl(
             ADD_WAT.as_bytes(),
@@ -3956,6 +4465,7 @@ mod tests {
             DEFAULT_MEMORY_LIMIT_BYTES,
             1024,
             &[],
+            None,
             None,
         )
         .unwrap();
@@ -4073,14 +4583,14 @@ mod tests {
 
     #[test]
     fn argument_parsing_and_trap_kinds() {
+        assert_eq!(parse_fuel_limit(1), 1);
+        assert_eq!(parse_fuel_limit(0), 0);
+        assert_eq!(parse_fuel_limit(-5), 0);
         assert_eq!(buffer_region("input", 4, 8).unwrap(), (4, 8));
         assert_eq!(buffer_region("input", 0, 0).unwrap(), (0, 0));
         assert!(buffer_region("input", -1, 8).is_err());
         assert!(buffer_region("output", 0, -1).is_err());
 
-        assert_eq!(parse_fuel_limit(1).unwrap(), 1);
-        assert!(parse_fuel_limit(0).is_err());
-        assert!(parse_fuel_limit(-5).is_err());
 
         assert_eq!(parse_timeout_millis(0).unwrap(), 0);
         assert_eq!(parse_timeout_millis(250).unwrap(), 250);

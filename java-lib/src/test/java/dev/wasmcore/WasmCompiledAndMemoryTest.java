@@ -324,4 +324,19 @@ class WasmCompiledAndMemoryTest {
             assertTrue(inMemory.toString().contains("WasmModule[source=<in-memory module>"));
         }
     }
+
+    @Test
+    void callBytesDirectHandlesZeroLengthSlicesAtNonZeroOffset() {
+        try (WasmModule module = WasmCore.loadModule(v1Wasm())) {
+            java.nio.ByteBuffer input = java.nio.ByteBuffer.allocateDirect(16);
+            input.position(16); // empty slice at non-zero offset
+            java.nio.ByteBuffer output = java.nio.ByteBuffer.allocateDirect(16);
+            output.position(16); // empty slice at non-zero offset
+
+            int written = module.callBytes("bytes_xor", input, output);
+            assertEquals(0, written);
+            assertEquals(16, input.position());
+            assertEquals(16, output.position());
+        }
+    }
 }

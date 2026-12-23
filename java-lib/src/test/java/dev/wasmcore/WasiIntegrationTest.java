@@ -92,6 +92,72 @@ class WasiIntegrationTest {
     }
 
     @Test
+    void allowClockAndAllowRandomCanBeDisabled() {
+        WasmModuleOptions noClock = WasmModuleOptions.defaults()
+                .withWasi(WasiOptions.defaults()
+                        .withCaptureOutput(true)
+                        .withAllowClock(false));
+        try (WasmModule module = WasmCore.loadModule(wasiModulePath(), noClock)) {
+            assertThrows(WasmTrapException.class, () -> module.callVoid("_start"));
+        }
+
+        WasmModuleOptions noRandom = WasmModuleOptions.defaults()
+                .withWasi(WasiOptions.defaults()
+                        .withCaptureOutput(true)
+                        .withAllowRandom(false));
+        try (WasmModule module = WasmCore.loadModule(wasiModulePath(), noRandom)) {
+            // Rust std HashMap falls back or panics when random_get fails; either way
+            // the guest call must not silently succeed with a hardcoded seed.
+            assertThrows(WasmTrapException.class, () -> module.callVoid("_start"));
+        }
+    }
+
+    @Test
+    void hotReloadReappliesWasiOptionsAndResetsOutputBuffers() {
+        WasiOptions wasi = WasiOptions.defaults()
+                .withArgs(List.of("reloaded.wasm"))
+                .withEnv("WASMCORE_MODE", "after-reload")
+                .withCaptureOutput(true);
+        WasmModuleOptions options = WasmModuleOptions.defaults().withWasi(wasi);
+
+        try (WasmModule module = WasmCore.loadModule(wasiModulePath(), options)) {
+            // Leave stdout unread from the first instance; reload must start with fresh buffers.
+            module.callVoid("_start");
+            assertTrue(module.hotReload());
+            assertEquals("", module.drainStdoutUtf8());
+
+            // Calling _start works again on the freshly reloaded instance.
+            module.callVoid("_start");
+            String stdout = module.drainStdoutUtf8();
+            assertTrue(stdout.contains("args=reloaded.wasm"), stdout);
+            assertTrue(stdout.contains("env=after-reload"), stdout);
+        }
+    }
+
+    @Test
+    void compiledModuleIsolatesWasiOutputPerInstance() {
+        try (CompiledModule compiled = WasmCore.compileModule(wasiModulePath())) {
+            WasmModuleOptions firstOptions = WasmModuleOptions.defaults()
+                    .withWasi(WasiOptions.defaults()
+                            .withEnv("WASMCORE_MODE", "instance-one")
+                            .withCaptureOutput(true));
+            WasmModuleOptions secondOptions = WasmModuleOptions.defaults()
+                    .withWasi(WasiOptions.defaults()
+                            .withEnv("WASMCORE_MODE", "instance-two")
+                            .withCaptureOutput(true));
+
+            try (WasmModule first = compiled.newInstance(firstOptions);
+                 WasmModule second = compiled.newInstance(secondOptions)) {
+                first.callVoid("_start");
+                second.callVoid("_start");
+
+                assertTrue(first.drainStdoutUtf8().contains("env=instance-one"));
+                assertTrue(second.drainStdoutUtf8().contains("env=instance-two"));
+            }
+        }
+    }
+
+    @Test
     void wasiOptionsValidation() {
         assertThrows(IllegalArgumentException.class, () -> WasiOptions.defaults().withMaxOutputBytes(-1));
         assertThrows(IllegalArgumentException.class, () -> WasiOptions.defaults().withEnv("", "v"));

@@ -8,7 +8,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A compiled WebAssembly module that can instantiate any number of independent
- * {@link WasmModule}s without recompiling the wasm bytes.
+ * {@link WasmModule}s. The fuel-metered artifact is compiled up front. The first
+ * instance with unlimited fuel compiles the matching artifact, which is then reused.
  *
  * <p>Compiled modules are created with {@link WasmCore#compileModule(java.nio.file.Path)}
  * or {@link WasmCore#compileModule(byte[])}:
@@ -93,6 +94,8 @@ public final class CompiledModule implements AutoCloseable {
                 bindings.names(),
                 bindings.kinds(),
                 bindings.callbacks(),
+                bindings.paramSignatures(),
+                bindings.resultSignatures(),
                 wasi != null,
                 wasiArgs,
                 wasiEnvKeys,
@@ -100,7 +103,9 @@ public final class CompiledModule implements AutoCloseable {
                 wasi != null && wasi.captureOutput(),
                 wasi == null ? 0 : wasi.maxOutputBytes(),
                 wasi != null && wasi.allowClock(),
-                wasi != null && wasi.allowRandom());
+                wasi != null && wasi.allowRandom(),
+                wasi == null ? null : wasi.onStdout().orElse(null),
+                wasi == null ? null : wasi.onStderr().orElse(null));
         return new WasmModule(null, moduleHandle, options);
     }
 

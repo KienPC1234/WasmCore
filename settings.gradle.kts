@@ -6,4 +6,4 @@ pluginManagement {
 
 rootProject.name = "wasmcore"
 
-include("java-lib")
+include("java-lib", "benchmarks")

@@ -10,6 +10,9 @@ publish = false
 name = "wasmcore_example"
 crate-type = ["cdylib"]
 
+[dependencies]
+wasmcore-guest = { path = "../wasmcore-guest" }
+
 [features]
 default = []
 # "v2" produces a different binary with changed behaviour so tests can verify

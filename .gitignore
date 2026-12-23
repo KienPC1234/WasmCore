@@ -1,14 +1,15 @@
 # Gradle / Java
 .gradle/
+.kotlin/
 build/
-java-lib/build/
-java-lib/.gradle/
 
 # Cargo build output
-rust-runtime/target/
-example-wasm/target/
-example-wasm/target-v2/
-example-wasi/target/
+target/
+/example-wasm/target-v2/
+
+# Generated benchmark results and local Minecraft runs
+/benchmarks/results/
+/examples/*/run/
 
 # Native libraries copied from rust-runtime/target by the Gradle build.
 # They are generated artifacts: the JAR produced by `./gradlew jar` contains them.

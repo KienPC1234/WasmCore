@@ -2,12 +2,19 @@ package dev.wasmcore.internal;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Extracts and loads the WasmCore native runtime bundled in the JAR.
@@ -49,8 +56,14 @@ public final class NativeLoader {
 
     private static final Object LOCK = new Object();
 
+    private static final AtomicLong TEMP_SEQUENCE = new AtomicLong(1);
+
     /** Set to {@code true} only after {@link System#load(String)} has succeeded. */
     private static volatile boolean loaded;
+
+    private static volatile Path loadedLibraryPath;
+    private static volatile String loadedOs;
+    private static volatile String loadedArch;
 
     private NativeLoader() {
     }
@@ -99,6 +112,9 @@ public final class NativeLoader {
                 error.initCause(e);
                 throw error;
             }
+            loadedLibraryPath = extracted.toAbsolutePath();
+            loadedOs = target.os();
+            loadedArch = target.arch();
             loaded = true;
         }
     }
@@ -110,6 +126,24 @@ public final class NativeLoader {
      */
     public static boolean isLoaded() {
         return loaded;
+    }
+
+    /**
+     * Returns the absolute path of the loaded native runtime library, or {@code null}
+     * before {@link #ensureLoaded()} completes.
+     */
+    public static Path loadedLibraryPath() {
+        return loadedLibraryPath;
+    }
+
+    /** Returns the normalized OS name detected when loading, or {@code null} before load. */
+    public static String loadedOs() {
+        return loadedOs;
+    }
+
+    /** Returns the normalized CPU architecture detected when loading, or {@code null} before load. */
+    public static String loadedArch() {
+        return loadedArch;
     }
 
     /**
@@ -210,8 +244,11 @@ public final class NativeLoader {
 
     /**
      * Copies the native library for {@code target} from {@code classLoader} into a
-     * private temporary directory and returns the extracted path. Both the file and its
-     * directory are scheduled for deletion when the JVM exits.
+     * content-hashed directory under {@code java.io.tmpdir} and returns the extracted
+     * path. Reuses an existing file of matching size so concurrent Windows processes
+     * do not contend on a locked {@code .dll} or leak copies on every launch. Falls back
+     * to a private per-process temporary directory if the shared target cannot be written
+     * or atomically moved into place.
      *
      * @throws UnsupportedOperationException if {@code classLoader} has no resource at
      *                                       {@code target.resourcePath()}; the message
@@ -220,23 +257,100 @@ public final class NativeLoader {
     static Path extract(NativeTarget target, ClassLoader classLoader) {
         // ClassLoader resource names are relative to the class path root (no leading slash).
         String resource = target.resourcePath().substring(1);
+        byte[] libraryBytes;
         try (InputStream in = classLoader.getResourceAsStream(resource)) {
             if (in == null) {
                 throw new UnsupportedOperationException("WasmCore: no native runtime is bundled for the detected platform"
                         + " os=" + target.os() + ", arch=" + target.arch()
                         + " (expected resource " + target.resourcePath() + " inside the JAR)");
             }
-            Path tempDir = Files.createTempDirectory("wasmcore-natives-");
-            // deleteOnExit removes entries in reverse registration order, so the
-            // directory (registered first) is removed after the library file inside it.
-            tempDir.toFile().deleteOnExit();
-            Path out = tempDir.resolve(target.libraryFileName());
-            out.toFile().deleteOnExit();
-            Files.copy(in, out, StandardCopyOption.REPLACE_EXISTING);
-            return out;
+            libraryBytes = in.readAllBytes();
         } catch (IOException e) {
-            throw new IllegalStateException("WasmCore: failed to extract native library " + target.resourcePath()
+            throw new IllegalStateException("WasmCore: failed to read native library " + target.resourcePath()
                     + " (os=" + target.os() + ", arch=" + target.arch() + "): " + e.getMessage(), e);
+        }
+
+        try {
+            String hash = sha256Prefix(libraryBytes, 16);
+            Path cacheDir = Path.of(System.getProperty("java.io.tmpdir"),
+                    "wasmcore-natives", target.platform() + "-" + hash);
+            Files.createDirectories(cacheDir);
+            Path targetFile = cacheDir.resolve(target.libraryFileName());
+
+            if (isUsableCachedFile(targetFile, libraryBytes.length)) {
+                return targetFile;
+            }
+
+            long pid = ProcessHandle.current().pid();
+            long seq = TEMP_SEQUENCE.getAndIncrement();
+            Path tempFile = cacheDir.resolve(target.libraryFileName() + "." + pid + "." + seq + ".tmp");
+            try {
+                Files.write(tempFile, libraryBytes);
+                moveIntoPlace(tempFile, targetFile);
+                return targetFile;
+            } catch (AccessDeniedException | FileAlreadyExistsException e) {
+                deleteQuietly(tempFile);
+                if (isUsableCachedFile(targetFile, libraryBytes.length)) {
+                    return targetFile;
+                }
+                return extractToPrivateTempDir(target, libraryBytes);
+            } catch (IOException e) {
+                deleteQuietly(tempFile);
+                return extractToPrivateTempDir(target, libraryBytes);
+            }
+        } catch (IOException e) {
+            try {
+                return extractToPrivateTempDir(target, libraryBytes);
+            } catch (IOException fallbackError) {
+                e.addSuppressed(fallbackError);
+                throw new IllegalStateException("WasmCore: failed to extract native library " + target.resourcePath()
+                        + " (os=" + target.os() + ", arch=" + target.arch() + "): " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private static Path extractToPrivateTempDir(NativeTarget target, byte[] libraryBytes) throws IOException {
+        Path tempDir = Files.createTempDirectory("wasmcore-natives-");
+        // deleteOnExit removes entries in reverse registration order, so the
+        // directory (registered first) is removed after the library file inside it.
+        tempDir.toFile().deleteOnExit();
+        Path out = tempDir.resolve(target.libraryFileName());
+        out.toFile().deleteOnExit();
+        Files.write(out, libraryBytes);
+        return out;
+    }
+
+    private static void moveIntoPlace(Path tempFile, Path targetFile) throws IOException {
+        try {
+            Files.move(tempFile, targetFile,
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static boolean isUsableCachedFile(Path file, int expectedLength) {
+        try {
+            return Files.isRegularFile(file) && Files.size(file) == expectedLength;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static void deleteQuietly(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignored) {
+            // Best-effort cleanup of staging file.
+        }
+    }
+
+    private static String sha256Prefix(byte[] bytes, int hexChars) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            return HexFormat.of().formatHex(digest).substring(0, hexChars);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 MessageDigest is unavailable", e);
         }
     }
 }

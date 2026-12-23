@@ -23,13 +23,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: "rust-runtime -> target"
           key: rust-tests
@@ -53,25 +53,30 @@ jobs:
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             lib: mc_wasm_runtime.dll
+            run_tests: true
           - platform: linux-x86_64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             lib: libmc_wasm_runtime.so
+            run_tests: true
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             lib: libmc_wasm_runtime.so
+            run_tests: true
           - platform: macos-aarch64
             runner: macos-14
             target: aarch64-apple-darwin
             lib: libmc_wasm_runtime.dylib
+            run_tests: true
           - platform: macos-x86_64
             runner: macos-14
             target: x86_64-apple-darwin
             lib: libmc_wasm_runtime.dylib
+            run_tests: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -79,7 +84,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: "rust-runtime -> target"
           cache-on-failure: false
@@ -93,8 +98,35 @@ jobs:
         working-directory: rust-runtime
         run: cargo test --locked --target ${{ matrix.target }}
 
+      - name: Set up JDK 21 (smoke tests)
+        if: matrix.run_tests
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Install wasm32 targets (smoke tests)
+        if: matrix.run_tests
+        run: rustup target add wasm32-unknown-unknown wasm32-wasip1
+
+      - name: Stage native binary for host smoke tests
+        if: matrix.run_tests
+        shell: bash
+        run: |
+          mkdir -p "java-lib/src/main/resources/natives/${{ matrix.platform }}"
+          cp "rust-runtime/target/${{ matrix.target }}/release/${{ matrix.lib }}" \
+             "java-lib/src/main/resources/natives/${{ matrix.platform }}/${{ matrix.lib }}"
+
+      - name: Run JUnit smoke tests on ${{ matrix.platform }}
+        if: matrix.run_tests
+        shell: bash
+        run: |
+          chmod +x gradlew
+          ./gradlew :java-lib:test -PskipCargoBuild=true --console=plain
+
       - name: Upload native artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: native-${{ matrix.platform }}
           path: rust-runtime/target/${{ matrix.target }}/release/${{ matrix.lib }}
@@ -110,10 +142,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: "21"
@@ -130,31 +162,31 @@ jobs:
 
       # Download each native artifact directly into java-lib/src/main/resources/natives/<platform>/
       - name: Download native-windows-x86_64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: native-windows-x86_64
           path: java-lib/src/main/resources/natives/windows-x86_64
 
       - name: Download native-linux-x86_64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: native-linux-x86_64
           path: java-lib/src/main/resources/natives/linux-x86_64
 
       - name: Download native-linux-aarch64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: native-linux-aarch64
           path: java-lib/src/main/resources/natives/linux-aarch64
 
       - name: Download native-macos-x86_64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: native-macos-x86_64
           path: java-lib/src/main/resources/natives/macos-x86_64
 
       - name: Download native-macos-aarch64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: native-macos-aarch64
           path: java-lib/src/main/resources/natives/macos-aarch64
@@ -170,7 +202,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          JAR="$(find java-lib/build/libs -maxdepth 1 -name 'wasmcore-*.jar' ! -name '*-sources.jar' -print -quit)"
+          JAR="$(find java-lib/build/libs -maxdepth 1 -name 'wasmcore-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -print -quit)"
           if [ -z "$JAR" ]; then
             echo "::error::No universal JAR was produced in java-lib/build/libs"
             exit 1
@@ -230,12 +262,13 @@ jobs:
         run: ./gradlew test -PskipCargoBuild=true --console=plain
 
       - name: Upload universal JAR
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: wasmcore-jar
           path: |
             java-lib/build/libs/wasmcore-*.jar
             !java-lib/build/libs/wasmcore-*-sources.jar
+            !java-lib/build/libs/wasmcore-*-javadoc.jar
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
@@ -250,7 +283,7 @@ jobs:
       contents: write
     steps:
       - name: Download universal JAR
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: wasmcore-jar
           path: dist
