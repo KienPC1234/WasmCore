@@ -328,13 +328,16 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                 let Some(iovs_end) = iovs_ptr.checked_add(iovs_bytes) else {
                     return ERRNO_FAULT;
                 };
+                let Some(nwritten_end) = nwritten_ptr.checked_add(4) else {
+                    return ERRNO_FAULT;
+                };
 
                 let mut total: usize = 0;
                 let mut copied: usize = 0;
                 let mut chunks: Vec<Vec<u8>> = Vec::new();
                 {
                     let data = memory.data(&caller);
-                    if iovs_end > data.len() {
+                    if iovs_end > data.len() || nwritten_end > data.len() {
                         return ERRNO_FAULT;
                     }
                     for i in 0..count {
@@ -363,6 +366,11 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                     }
                 }
 
+                // Publish the validated byte count before changing capture or callback state.
+                let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
+                memory.data_mut(&mut caller)[nwritten_ptr..nwritten_end]
+                    .copy_from_slice(&total_u32.to_le_bytes());
+
                 let mut pending_callbacks: Vec<(Arc<GlobalObject>, String)> = Vec::new();
                 let Some(wasi) = caller.data_mut().wasi.as_mut() else {
                     return ERRNO_NOSYS;
@@ -378,11 +386,6 @@ pub(crate) fn register_wasi_preview1(linker: &mut Linker<StoreData>) -> Result<(
                     }
                 }
 
-                let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
-                let data_mut = memory.data_mut(&mut caller);
-                if !write_u32_le(data_mut, nwritten_ptr, total_u32) {
-                    return ERRNO_FAULT;
-                }
                 for (callback, text) in pending_callbacks {
                     invoke_output_callback(&callback, &text);
                 }
@@ -741,6 +744,10 @@ mod tests {
             (data (i32.const 64) "hello world!")
             (func (export "write_huge_iovs") (result i32)
                 (call $fd_write (i32.const 1) (i32.const 0) (i32.const 0x7fffffff) (i32.const 16)))
+            (func (export "write_out_of_bounds_count") (result i32)
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 12))
+                (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 65535)))
             (func (export "write_repeated") (result i32)
                 ;; Two iovecs pointing to the same 12-byte buffer ("hello world!")
                 (i32.store (i32.const 0) (i32.const 64))
@@ -773,6 +780,12 @@ mod tests {
             .get_typed_func::<(), i32>(&mut store, "write_huge_iovs")
             .unwrap();
         assert_eq!(huge.call(&mut store, ()).unwrap(), ERRNO_FAULT);
+
+        let out_of_bounds = instance
+            .get_typed_func::<(), i32>(&mut store, "write_out_of_bounds_count")
+            .unwrap();
+        assert_eq!(out_of_bounds.call(&mut store, ()).unwrap(), ERRNO_FAULT);
+        assert!(store.data_mut().wasi.as_mut().unwrap().drain_stdout().is_empty());
 
         let repeated = instance
             .get_typed_func::<(), i32>(&mut store, "write_repeated")

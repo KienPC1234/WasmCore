@@ -323,8 +323,21 @@ mod tests {
     fn cache_key_changes_with_fuel_mode() {
         let bytes = b"(module)";
         assert_ne!(
-            cache_key_hex(crate::engine_for(1).unwrap(), bytes),
-            cache_key_hex(crate::engine_for(0).unwrap(), bytes)
+            cache_key_hex(crate::engine_for(1, false).unwrap(), bytes),
+            cache_key_hex(crate::engine_for(0, false).unwrap(), bytes)
+        );
+    }
+
+    #[test]
+    fn cache_key_changes_with_debug_mode() {
+        let bytes = b"(module)";
+        assert_ne!(
+            cache_key_hex(crate::engine_for(1, false).unwrap(), bytes),
+            cache_key_hex(crate::engine_for(1, true).unwrap(), bytes)
+        );
+        assert_ne!(
+            cache_key_hex(crate::engine_for(0, false).unwrap(), bytes),
+            cache_key_hex(crate::engine_for(0, true).unwrap(), bytes)
         );
     }
 

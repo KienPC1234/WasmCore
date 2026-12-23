@@ -66,8 +66,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -135,24 +135,135 @@ const INVALID_HANDLE: i64 = 0;
 // Global state
 // ---------------------------------------------------------------------------
 
-/// Shared engines for metered and unlimited execution.
-static STANDARD_ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
-static FAST_ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+/// Power-of-two shard count for native handle tables to avoid global lock contention.
+const HANDLE_SHARDS: usize = 32;
 
-/// Guards that the epoch ticker thread is spawned at most once.
+/// Shared engines indexed by `[metered as usize][debug_info as usize]`.
+/// Keeps release and debug-info engines completely isolated.
+static ENGINES: [[OnceLock<Result<Engine, String>>; 2]; 2] = [
+    [OnceLock::new(), OnceLock::new()],
+    [OnceLock::new(), OnceLock::new()],
+];
+
+/// Guards that the demand-driven epoch ticker thread is spawned at most once.
 static EPOCH_TICKER: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// Handle table: `handle -> Arc<InstanceSlot>`.
-static INSTANCES: OnceLock<RwLock<HashMap<i64, Arc<InstanceSlot>>>> = OnceLock::new();
+/// Number of currently executing guest calls with a wall-clock timeout.
+/// When zero, the epoch ticker thread parks on `TICKER_NOTIFY` with zero wakeups.
+static ACTIVE_TIMED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// Compiled-module table: `compiled handle -> Arc<CompiledEntry>` (from `WasmCore.compileModule`).
-/// A `wasmtime::Module` is thread-safe and can instantiate any number of independent
-/// stores/instances without recompiling the wasm bytes.
-static COMPILED_MODULES: OnceLock<RwLock<HashMap<i64, Arc<CompiledEntry>>>> = OnceLock::new();
+/// Notification pair used to wake the parked epoch ticker thread when a timed call starts.
+static TICKER_NOTIFY: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+
+/// Fixed power-of-two sharded map: `handle -> Arc<V>`.
+///
+/// Lookups hold a single shard read lock only long enough to clone the `Arc`.
+/// Removals return the `Arc` so heavy drops happen outside every lock.
+struct ShardedMap<V> {
+    shards: [RwLock<HashMap<i64, Arc<V>>>; HANDLE_SHARDS],
+}
+
+impl<V> ShardedMap<V> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
+
+    #[inline]
+    fn shard_index(handle: i64) -> usize {
+        // Fibonacci hash mixes sequential monotonic handles evenly across all 32 shards.
+        ((handle as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+    }
+
+    #[inline]
+    fn read_shard(&self, handle: i64) -> RwLockReadGuard<'_, HashMap<i64, Arc<V>>> {
+        self.shards[Self::shard_index(handle)]
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[inline]
+    fn write_shard(&self, handle: i64) -> RwLockWriteGuard<'_, HashMap<i64, Arc<V>>> {
+        self.shards[Self::shard_index(handle)]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get_cloned(&self, handle: i64) -> Option<Arc<V>> {
+        self.read_shard(handle).get(&handle).cloned()
+    }
+
+    fn insert(&self, handle: i64, value: Arc<V>) {
+        self.write_shard(handle).insert(handle, value);
+    }
+
+    fn remove(&self, handle: i64) -> Option<Arc<V>> {
+        self.write_shard(handle).remove(&handle)
+    }
+}
+
+/// Sharded handle table: `handle -> Arc<InstanceSlot>`.
+static INSTANCES: OnceLock<ShardedMap<InstanceSlot>> = OnceLock::new();
+
+/// Sharded compiled-module table: `compiled handle -> Arc<CompiledEntry>`.
+static COMPILED_MODULES: OnceLock<ShardedMap<CompiledEntry>> = OnceLock::new();
 
 /// Source of opaque module handles (shared by instances and compiled modules). Handles
 /// are never reused, so a stale handle can never accidentally address a newer module.
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+
+fn ticker_notify() -> &'static (Mutex<bool>, Condvar) {
+    TICKER_NOTIFY.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn wake_epoch_ticker() {
+    let (lock, cvar) = ticker_notify();
+    let mut pending = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *pending = true;
+    cvar.notify_one();
+}
+
+fn bump_engine_epoch(metered: bool, debug_info: bool) {
+    if let Some(Ok(engine)) = ENGINES[usize::from(metered)][usize::from(debug_info)].get() {
+        engine.increment_epoch();
+    }
+}
+
+fn bump_all_epochs() {
+    for row in &ENGINES {
+        for slot in row {
+            if let Some(Ok(engine)) = slot.get() {
+                engine.increment_epoch();
+            }
+        }
+    }
+}
+
+/// RAII guard registering an active timed call so the demand-driven epoch ticker
+/// runs only while at least one call has a wall-clock timeout configured.
+struct TimedCallGuard {
+    active: bool,
+}
+
+impl TimedCallGuard {
+    #[inline]
+    fn enter(has_timeout: bool) -> Self {
+        if has_timeout && ACTIVE_TIMED_CALLS.fetch_add(1, Ordering::AcqRel) == 0 {
+            wake_epoch_ticker();
+        }
+        Self { active: has_timeout }
+    }
+}
+
+impl Drop for TimedCallGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            ACTIVE_TIMED_CALLS.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
 
 type GlobalObject = Global<JObject<'static>>;
 
@@ -459,6 +570,7 @@ fn describe_module(module: &Module) -> (Vec<ExternInfo>, Vec<ExternInfo>) {
 /// instance's store. Kept behind an `Arc` so calls and `cancel` never hold the map lock.
 struct InstanceSlot {
     metered: bool,
+    debug_info: bool,
     instance: Mutex<WasmInstance>,
     cancel_flag: Arc<AtomicBool>,
 }
@@ -537,20 +649,54 @@ impl fmt::Display for CallCancelled {
 
 impl std::error::Error for CallCancelled {}
 
+const MAX_BACKTRACE_FRAMES: usize = 24;
+const MAX_BACKTRACE_BYTES: usize = 4096;
+
+/// Extracts and bounds a formatted Wasmtime backtrace from a trap error.
+fn format_wasm_backtrace(error: &anyhow::Error) -> String {
+    let Some(bt) = error.downcast_ref::<wasmtime::WasmBacktrace>() else {
+        return String::new();
+    };
+    let frames = bt.frames();
+    if frames.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\nwasm backtrace:");
+    for (i, frame) in frames.iter().take(MAX_BACKTRACE_FRAMES).enumerate() {
+        let name = frame.func_name().unwrap_or("<unknown>");
+        let module = frame.module().name().unwrap_or("<module>");
+        let line = match frame.func_offset() {
+            Some(off) => format!("\n  #{i}: {module}!{name}+0x{off:x}"),
+            None => format!("\n  #{i}: {module}!{name}"),
+        };
+        if out.len() + line.len() > MAX_BACKTRACE_BYTES {
+            out.push_str("\n  ... (backtrace truncated)");
+            break;
+        }
+        out.push_str(&line);
+    }
+    if frames.len() > MAX_BACKTRACE_FRAMES && !out.contains("truncated") {
+        let remaining = frames.len() - MAX_BACKTRACE_FRAMES;
+        out.push_str(&format!("\n  ... ({remaining} more frames truncated)"));
+    }
+    out
+}
+
 /// A wasm trap raised by the guest (other than fuel exhaustion / timeout / cancel).
 #[derive(Debug)]
 struct GuestTrap {
     function: String,
     trap: Trap,
     kind: &'static str,
+    backtrace: String,
 }
 
 impl fmt::Display for GuestTrap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "WebAssembly trap while calling `{}`: {}",
-            self.function, self.trap
+            "WebAssembly trap while calling `{}`: {}{}",
+            self.function, self.trap, self.backtrace
         )
     }
 }
@@ -1154,6 +1300,7 @@ impl WasmInstance {
                 function: func_name.to_owned(),
                 trap,
                 kind: trap_kind(trap),
+                backtrace: format_wasm_backtrace(&error),
             });
         }
 
@@ -1244,10 +1391,11 @@ fn from_wasmtime<T>(result: wasmtime::Result<T>) -> Result<T> {
     result.map_err(anyhow::Error::from)
 }
 
-/// Returns the engine for the requested fuel mode, with a shared ticker for both.
-fn engine_for(fuel_limit: u64) -> Result<&'static Engine> {
+/// Returns the engine for the requested `(fuel_limit > 0, debug_info)` mode.
+/// Keeps debug-info engines isolated from release engines and AOT caches.
+fn engine_for(fuel_limit: u64, debug_info: bool) -> Result<&'static Engine> {
     let metered = fuel_limit > 0;
-    let singleton = if metered { &STANDARD_ENGINE } else { &FAST_ENGINE };
+    let singleton = &ENGINES[usize::from(metered)][usize::from(debug_info)];
     singleton
         .get_or_init(|| {
             let mut config = Config::new();
@@ -1258,18 +1406,36 @@ fn engine_for(fuel_limit: u64) -> Result<&'static Engine> {
                 .wasm_simd(true)
                 .wasm_bulk_memory(true)
                 .wasm_multi_value(true)
-                .parallel_compilation(true);
+                .parallel_compilation(true)
+                .debug_info(debug_info)
+                .wasm_backtrace_max_frames(std::num::NonZeroUsize::new(MAX_BACKTRACE_FRAMES))
+                .wasm_backtrace_details(if debug_info {
+                    wasmtime::WasmBacktraceDetails::Enable
+                } else {
+                    wasmtime::WasmBacktraceDetails::Disable
+                });
             let engine = Engine::new(&config).map_err(|error| format!("{error:#}"))?;
             EPOCH_TICKER
                 .get_or_init(|| {
+                    // Initialize the condvar pair before spawning the worker.
+                    let _ = ticker_notify();
                     std::thread::Builder::new()
                         .name("wasmcore-epoch".to_owned())
                         .spawn(|| loop {
-                            std::thread::sleep(EPOCH_TICK);
-                            for engine in [&STANDARD_ENGINE, &FAST_ENGINE] {
-                                if let Some(Ok(engine)) = engine.get() {
-                                    engine.increment_epoch();
+                            let (lock, cvar) = ticker_notify();
+                            {
+                                let mut pending =
+                                    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                                while ACTIVE_TIMED_CALLS.load(Ordering::Acquire) == 0 && !*pending {
+                                    pending = cvar
+                                        .wait(pending)
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 }
+                                *pending = false;
+                            }
+                            while ACTIVE_TIMED_CALLS.load(Ordering::Acquire) > 0 {
+                                std::thread::sleep(EPOCH_TICK);
+                                bump_all_epochs();
                             }
                         })
                         .map(|_| ())
@@ -1285,7 +1451,7 @@ fn engine_for(fuel_limit: u64) -> Result<&'static Engine> {
 
 #[cfg(test)]
 fn engine() -> Result<&'static Engine> {
-    engine_for(DEFAULT_FUEL_PER_CALL)
+    engine_for(DEFAULT_FUEL_PER_CALL, false)
 }
 
 /// Resolves JNI metadata in the class loader that loaded the library.
@@ -1676,9 +1842,10 @@ fn instantiate_module(
     host_functions: &[HostFunctionSpec],
     wasi_config: Option<&WasiConfig>,
     cancel_flag: Arc<AtomicBool>,
+    debug_info: bool,
 ) -> Result<WasmInstance> {
-    if !Engine::same(engine, module.engine()) || !Engine::same(engine, engine_for(fuel_limit)?) {
-        return Err(load_failure("compiled module engine does not match the requested fuel mode"));
+    if !Engine::same(engine, module.engine()) || !Engine::same(engine, engine_for(fuel_limit, debug_info)?) {
+        return Err(load_failure("compiled module engine does not match the requested fuel/debug mode"));
     }
     if memory_limit_bytes == 0 || memory_limit_bytes as u64 > MAX_MEMORY_LIMIT_BYTES {
         return Err(load_failure(format!(
@@ -1719,6 +1886,7 @@ fn instantiate_module(
     store.set_epoch_deadline(1);
 
     let linker = build_linker(engine, host_functions, wasi_config.is_some())?;
+    let _timed = TimedCallGuard::enter(timeout_ms > 0);
     let instance = from_wasmtime(linker.instantiate(&mut store, module)).map_err(|error| {
         let mut message = format!("failed to instantiate WebAssembly module: {error:#}");
         if wasi_config.is_none() && message.contains("wasi_snapshot_preview1") {
@@ -1748,62 +1916,46 @@ fn instantiate_module(
 }
 
 // ---------------------------------------------------------------------------
-// Handle table (handle -> Arc<InstanceSlot>)
+// Sharded handle tables (handle -> Arc<InstanceSlot> / Arc<CompiledEntry>)
 // ---------------------------------------------------------------------------
 
-fn instances() -> &'static RwLock<HashMap<i64, Arc<InstanceSlot>>> {
-    INSTANCES.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Locks the handle table for reading, recovering from poisoning.
-///
-/// A panic while a lock is held poisons it; we never want one failed call to
-/// permanently disable the runtime, so poisoned guards are recovered instead of
-/// panicking.
-fn read_instances() -> RwLockReadGuard<'static, HashMap<i64, Arc<InstanceSlot>>> {
-    instances()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn write_instances() -> RwLockWriteGuard<'static, HashMap<i64, Arc<InstanceSlot>>> {
-    instances()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn instances() -> &'static ShardedMap<InstanceSlot> {
+    INSTANCES.get_or_init(ShardedMap::new)
 }
 
 fn lock_instance(slot: &Mutex<WasmInstance>) -> MutexGuard<'_, WasmInstance> {
     slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Looks up the slot for `handle`, holding the map lock only for the lookup itself.
+/// Looks up the slot for `handle`, holding the shard read lock only for the clone.
 fn lookup_slot(handle: i64) -> Result<Arc<InstanceSlot>> {
-    read_instances()
-        .get(&handle)
-        .cloned()
+    instances()
+        .get_cloned(handle)
         .ok_or_else(|| anyhow!("unknown or already unloaded module handle: {handle}"))
 }
 
 /// Runs `body` against the instance behind `handle`.
 ///
-/// The map lock is released before the instance mutex is taken, so a long call on one
-/// module never delays `load`, `unload` or calls on other modules. Calls on the same
-/// module are still serialized by the instance mutex.
+/// The shard read lock is released before the instance mutex is taken, so a long call
+/// on one module never delays `load`, `unload` or calls on other modules. Calls on the
+/// same module are still serialized by the instance mutex.
 fn with_instance<T>(handle: i64, body: impl FnOnce(&mut WasmInstance) -> Result<T>) -> Result<T> {
     let slot = lookup_slot(handle)?;
     let mut instance = lock_instance(&slot.instance);
+    let _timed = TimedCallGuard::enter(instance.timeout_ms > 0);
     body(&mut instance)
 }
 
-/// Inserts a freshly instantiated module into the handle table and returns its handle.
-fn store_instance(instance: WasmInstance, cancel_flag: Arc<AtomicBool>) -> i64 {
+/// Inserts a freshly instantiated module into the sharded handle table.
+fn store_instance(instance: WasmInstance, cancel_flag: Arc<AtomicBool>, debug_info: bool) -> i64 {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let slot = Arc::new(InstanceSlot {
         metered: instance.fuel_limit > 0,
+        debug_info,
         instance: Mutex::new(instance),
         cancel_flag,
     });
-    write_instances().insert(handle, slot);
+    instances().insert(handle, slot);
     handle
 }
 
@@ -1817,8 +1969,9 @@ fn load_impl(
     host_functions: &[HostFunctionSpec],
     wasi_config: Option<&WasiConfig>,
     cache_dir: Option<&Path>,
+    debug_info: bool,
 ) -> Result<i64> {
-    let engine = engine_for(fuel_limit)?;
+    let engine = engine_for(fuel_limit, debug_info)?;
     let module = compile_module(engine, wasm_bytes, max_module_bytes, cache_dir)?;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let instance = instantiate_module(
@@ -1830,8 +1983,9 @@ fn load_impl(
         host_functions,
         wasi_config,
         cancel_flag.clone(),
+        debug_info,
     )?;
-    Ok(store_instance(instance, cancel_flag))
+    Ok(store_instance(instance, cancel_flag, debug_info))
 }
 
 /// Atomically replaces the instance behind `handle` with a freshly compiled one.
@@ -1848,28 +2002,28 @@ fn reload_impl(
     host_functions: &[HostFunctionSpec],
     wasi_config: Option<&WasiConfig>,
     cache_dir: Option<&Path>,
+    debug_info: bool,
 ) -> Result<bool> {
     if handle == INVALID_HANDLE {
         bail!("invalid module handle: {handle}");
     }
 
     // Cheap existence check first so we do not compile for a handle that is gone.
-    let slot = {
-        let map = read_instances();
-        match map.get(&handle) {
-            Some(slot) => slot.clone(),
-            None => return Ok(false),
-        }
+    let Some(slot) = instances().get_cloned(handle) else {
+        return Ok(false);
     };
 
     if slot.metered != (fuel_limit > 0) {
         return Err(load_failure("hot reload must preserve the module's fuel mode"));
     }
+    if slot.debug_info != debug_info {
+        return Err(load_failure("hot reload must preserve the module's debug mode"));
+    }
 
     // Compile and instantiate outside every lock: the old instance keeps serving calls
     // meanwhile. The replacement shares the slot's cancellation flag so `cancel(handle)`
     // keeps working across the swap.
-    let engine = engine_for(fuel_limit)?;
+    let engine = engine_for(fuel_limit, debug_info)?;
     let module = compile_module(engine, wasm_bytes, max_module_bytes, cache_dir)?;
     let mut replacement = instantiate_module(
         engine,
@@ -1880,50 +2034,58 @@ fn reload_impl(
         host_functions,
         wasi_config,
         slot.cancel_flag.clone(),
+        debug_info,
     )?;
 
-    // Wait for any in-flight call on this module to finish (no map lock is held while
+    // Wait for any in-flight call on this module to finish (no shard lock is held while
     // waiting, so calls on other modules and nested host calls are never blocked).
     let mut instance = lock_instance(&slot.instance);
 
-    // While holding the instance lock, take the map read lock to make the final
-    // "still the same slot?" check and the swap atomic with respect to `unload`.
-    let map = read_instances();
-    let still_loaded = map
+    // While holding the instance lock, take only this handle's shard read lock to make
+    // the final "still the same slot?" check and swap atomic with respect to `unload`.
+    let shard = instances().read_shard(handle);
+    let still_loaded = shard
         .get(&handle)
         .is_some_and(|current| Arc::ptr_eq(current, &slot));
     if !still_loaded {
-        // Unloaded (or replaced) while the replacement was compiling; drop it.
+        // Unloaded (or replaced) while the replacement was compiling; drop it outside locks.
+        drop(shard);
+        drop(instance);
+        drop(replacement);
         return Ok(false);
     }
     replacement.generation = instance.generation.checked_add(1)
         .context("module reload generation exhausted")?;
     let previous = std::mem::replace(&mut *instance, replacement);
-    drop(map);
+    drop(shard);
     drop(instance);
     drop(previous);
     Ok(true)
 }
 
-/// Removes `handle` from the table and drops its instance.
+/// Removes `handle` from its shard table, signals cancellation for any active call,
+/// and drops the instance outside every lock.
 ///
-/// If a call is still in flight, the instance is dropped as soon as that call finishes.
-/// Unloading an unknown or already-unloaded handle is a no-op.
+/// Unloading an unknown or already-unloaded handle is a harmless no-op.
 fn unload_impl(handle: i64) {
-    let removed = { write_instances().remove(&handle) };
-    drop(removed);
+    let removed = instances().remove(handle);
+    if let Some(slot) = removed {
+        slot.cancel_flag.store(true, Ordering::Release);
+        bump_engine_epoch(slot.metered, slot.debug_info);
+        drop(slot);
+    }
 }
 
-/// Requests cancellation of the call currently running on `handle` (if any).
+/// Requests lock-free cancellation of the call currently running on `handle` (if any).
 ///
-/// The epoch callback notices the flag within about [`EPOCH_TICK`] and interrupts the
-/// guest with [`CallCancelled`]. The flag is reset at the start of the next call.
-/// Returns `false` if the handle is not loaded.
+/// Never acquires the instance mutex: sets the atomic cancellation flag and immediately
+/// increments the engine epoch so even untimed calls abort promptly while the ticker
+/// thread stays parked. Returns `false` if the handle is not loaded.
 fn cancel_impl(handle: i64) -> bool {
-    let slot = read_instances().get(&handle).cloned();
-    match slot {
+    match instances().get_cloned(handle) {
         Some(slot) => {
             slot.cancel_flag.store(true, Ordering::Release);
+            bump_engine_epoch(slot.metered, slot.debug_info);
             true
         }
         None => false,
@@ -1934,41 +2096,39 @@ fn cancel_impl(handle: i64) -> bool {
 // Compiled modules (compile once, instantiate many times)
 // ---------------------------------------------------------------------------
 
-fn compiled_modules() -> &'static RwLock<HashMap<i64, Arc<CompiledEntry>>> {
-    COMPILED_MODULES.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-fn read_compiled_modules() -> RwLockReadGuard<'static, HashMap<i64, Arc<CompiledEntry>>> {
-    compiled_modules()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn write_compiled_modules() -> RwLockWriteGuard<'static, HashMap<i64, Arc<CompiledEntry>>> {
-    compiled_modules()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn compiled_modules() -> &'static ShardedMap<CompiledEntry> {
+    COMPILED_MODULES.get_or_init(ShardedMap::new)
 }
 
 struct CompiledEntry {
+    default_debug: bool,
     standard: Module,
-    // Instance options can select either engine. Compile the alternate artifact once on demand.
-    fast: Mutex<Option<Module>>,
+    // Alternate engine variants compiled lazily on demand: [metered][debug_info].
+    variants: [[Mutex<Option<Module>>; 2]; 2],
     wasm_bytes: Box<[u8]>,
     cache_dir: Option<std::path::PathBuf>,
 }
 
 /// Compiles the standard artifact and stores it under a fresh handle.
-fn compile_impl(wasm_bytes: &[u8], max_module_bytes: usize, cache_dir: Option<&Path>) -> Result<i64> {
-    let standard = compile_module(engine_for(1)?, wasm_bytes, max_module_bytes, cache_dir)?;
+fn compile_impl(
+    wasm_bytes: &[u8],
+    max_module_bytes: usize,
+    cache_dir: Option<&Path>,
+    debug_info: bool,
+) -> Result<i64> {
+    let standard = compile_module(engine_for(1, debug_info)?, wasm_bytes, max_module_bytes, cache_dir)?;
     let compiled = CompiledEntry {
+        default_debug: debug_info,
         standard,
-        fast: Mutex::new(None),
+        variants: [
+            [Mutex::new(None), Mutex::new(None)],
+            [Mutex::new(None), Mutex::new(None)],
+        ],
         wasm_bytes: wasm_bytes.into(),
         cache_dir: cache_dir.map(Path::to_path_buf),
     };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    write_compiled_modules().insert(handle, Arc::new(compiled));
+    compiled_modules().insert(handle, Arc::new(compiled));
     Ok(handle)
 }
 
@@ -1980,19 +2140,22 @@ fn instantiate_compiled_impl(
     memory_limit_bytes: usize,
     host_functions: &[HostFunctionSpec],
     wasi_config: Option<&WasiConfig>,
+    debug_info: bool,
 ) -> Result<i64> {
-    let compiled = read_compiled_modules()
-        .get(&compiled_handle)
-        .cloned()
+    let compiled = compiled_modules()
+        .get_cloned(compiled_handle)
         .ok_or_else(|| {
             anyhow!("unknown or already released compiled module handle: {compiled_handle}")
         })?;
-    let engine = engine_for(fuel_limit)?;
-    let module = if fuel_limit > 0 {
+    let metered = fuel_limit > 0;
+    let engine = engine_for(fuel_limit, debug_info)?;
+    let module = if metered && debug_info == compiled.default_debug {
         compiled.standard.clone()
     } else {
-        let mut fast = compiled.fast.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(module) = fast.as_ref() {
+        let mut slot = compiled.variants[usize::from(metered)][usize::from(debug_info)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(module) = slot.as_ref() {
             module.clone()
         } else {
             let module = compile_module(
@@ -2001,7 +2164,7 @@ fn instantiate_compiled_impl(
                 compiled.wasm_bytes.len(),
                 compiled.cache_dir.as_deref(),
             )?;
-            *fast = Some(module.clone());
+            *slot = Some(module.clone());
             module
         }
     };
@@ -2015,13 +2178,14 @@ fn instantiate_compiled_impl(
         host_functions,
         wasi_config,
         cancel_flag.clone(),
+        debug_info,
     )?;
-    Ok(store_instance(instance, cancel_flag))
+    Ok(store_instance(instance, cancel_flag, debug_info))
 }
 
 /// Releases a compiled-module handle. Instances already created from it keep working.
 fn release_compiled_impl(compiled_handle: i64) {
-    let removed = { write_compiled_modules().remove(&compiled_handle) };
+    let removed = compiled_modules().remove(compiled_handle);
     drop(removed);
 }
 
@@ -2968,6 +3132,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_load<'local>(
     wasi_on_stdout: JObject<'local>,
     wasi_on_stderr: JObject<'local>,
     cache_dir: JString<'local>,
+    debug_info: jboolean,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
         let bytes = read_bytes(env, &wasm_bytes)?;
@@ -3007,6 +3172,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_load<'local>(
             &host_functions,
             wasi_config.as_ref(),
             cache_path.as_deref(),
+            debug_info != JNI_FALSE,
         )
     })
 }
@@ -3039,6 +3205,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
     wasi_on_stdout: JObject<'local>,
     wasi_on_stderr: JObject<'local>,
     cache_dir: JString<'local>,
+    debug_info: jboolean,
 ) -> jboolean {
     jni_guard(&mut env, JNI_FALSE, |env| {
         let bytes = read_bytes(env, &wasm_bytes)?;
@@ -3080,6 +3247,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
                 &host_functions,
                 wasi_config.as_ref(),
                 cache_path.as_deref(),
+                debug_info != JNI_FALSE,
             )? {
                 JNI_TRUE
             } else {
@@ -3089,7 +3257,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
     })
 }
 
-/// `static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir)`
+/// `static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir, boolean debugInfo)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_compile<'local>(
     mut env: EnvUnowned<'local>,
@@ -3097,12 +3265,13 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_compile<'local>
     wasm_bytes: JByteArray<'local>,
     max_module_bytes: jlong,
     cache_dir: JString<'local>,
+    debug_info: jboolean,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
         let bytes = read_bytes(env, &wasm_bytes)?;
         let max_module_bytes = parse_max_module_bytes(max_module_bytes)?;
         let cache_path = read_optional_cache_dir(env, &cache_dir)?;
-        compile_impl(&bytes, max_module_bytes, cache_path.as_deref())
+        compile_impl(&bytes, max_module_bytes, cache_path.as_deref(), debug_info != JNI_FALSE)
     })
 }
 
@@ -3131,6 +3300,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_instantiateComp
     wasi_allow_random: jboolean,
     wasi_on_stdout: JObject<'local>,
     wasi_on_stderr: JObject<'local>,
+    debug_info: jboolean,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
         let fuel_limit = parse_fuel_limit(fuel_limit);
@@ -3165,6 +3335,7 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_instantiateComp
             memory_limit,
             &host_functions,
             wasi_config.as_ref(),
+            debug_info != JNI_FALSE,
         )
     })
 }
@@ -3862,7 +4033,7 @@ mod tests {
             &[],
             None,
             None,
-        )
+         false,)
         .expect("module should load")
     }
 
@@ -3920,7 +4091,7 @@ mod tests {
             &[],
             None,
             None,
-        )
+         false,)
         .unwrap());
         assert_eq!(call_int_impl(handle, "add", 1, 2).unwrap(), 103);
 
@@ -3936,7 +4107,7 @@ mod tests {
             &[],
             None,
             None,
-        )
+         false,)
         .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{error:#}").contains("compile WebAssembly module"));
@@ -3954,7 +4125,7 @@ mod tests {
             &[],
             None,
             None,
-        )
+         false,)
         .unwrap());
     }
 
@@ -3999,7 +4170,7 @@ mod tests {
 
     #[test]
     fn custom_fuel_limit_is_applied_and_reported() {
-        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
+        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None, false)
             .unwrap();
         let error = call_int_impl(handle, "spin", 0, 0).unwrap_err();
         let fuel = error.downcast_ref::<FuelExhausted>().unwrap();
@@ -4015,12 +4186,12 @@ mod tests {
     #[test]
     fn unlimited_instances_use_a_matching_engine_without_fuel() {
         let bytes = TYPED_WAT.as_bytes();
-        let compiled = compile_impl(bytes, DEFAULT_MAX_MODULE_BYTES, None).unwrap();
-        let handle = instantiate_compiled_impl(compiled, 0, 60, DEFAULT_MEMORY_LIMIT_BYTES, &[], None)
+        let compiled = compile_impl(bytes, DEFAULT_MAX_MODULE_BYTES, None, false).unwrap();
+        let handle = instantiate_compiled_impl(compiled, 0, 60, DEFAULT_MEMORY_LIMIT_BYTES, &[], None, false)
             .unwrap();
         release_compiled_impl(compiled);
         with_instance(handle, |instance| {
-            assert!(Engine::same(instance.store.engine(), engine_for(0)?));
+            assert!(Engine::same(instance.store.engine(), engine_for(0, false)?));
             assert!(!Engine::same(instance.store.engine(), engine()?));
             assert!(instance.store.get_fuel().is_err());
             Ok(())
@@ -4029,7 +4200,7 @@ mod tests {
         assert_eq!(last_consumed_fuel_impl(handle).unwrap(), 0);
         assert!(call_int_impl(handle, "spin", 0, 0).unwrap_err().is::<CallTimeout>());
         assert!(reload_impl(handle, bytes, 1, 0, DEFAULT_MEMORY_LIMIT_BYTES,
-            DEFAULT_MAX_MODULE_BYTES, &[], None, None).unwrap_err().is::<LoadFailure>());
+            DEFAULT_MAX_MODULE_BYTES, &[], None, None, false).unwrap_err().is::<LoadFailure>());
         assert_eq!(call_long_impl(handle, "mul64", 6, 7).unwrap(), 42);
         unload_impl(handle);
     }
@@ -4045,7 +4216,7 @@ mod tests {
             Ok(id)
         }).unwrap();
         assert!(reload_impl(handle, bytes, DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES,
-            DEFAULT_MAX_MODULE_BYTES, &[], None, None).unwrap());
+            DEFAULT_MAX_MODULE_BYTES, &[], None, None, false).unwrap());
         with_instance(handle, |instance| {
             let new_id = instance.resolve_function("mul64".to_owned())?;
             assert_eq!(new_id as u32, id as u32);
@@ -4059,7 +4230,7 @@ mod tests {
     #[test]
     fn wall_clock_timeout_interrupts_runaway_guests() {
         // Huge fuel budget so that only the wall-clock timeout can stop the loop.
-        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 120, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
+        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 120, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None, false)
             .unwrap();
         let started = Instant::now();
         let error = call_int_impl(handle, "spin", 0, 0).unwrap_err();
@@ -4080,7 +4251,7 @@ mod tests {
 
     #[test]
     fn cancel_interrupts_a_call_from_another_thread() {
-        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
+        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000_000_000_000, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None, false)
             .unwrap();
         let worker = std::thread::spawn(move || call_int_impl(handle, "spin", 0, 0));
 
@@ -4103,7 +4274,7 @@ mod tests {
     #[test]
     fn memory_limit_is_enforced_on_growth_and_instantiation() {
         // One page (64 KiB) allowed: growing by one page must fail, memory stays at 1 page.
-        let handle = load_impl(MEMORY_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
+        let handle = load_impl(MEMORY_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None, None, false)
             .unwrap();
         assert_eq!(call_int_impl(handle, "pages", 0, 0).unwrap(), 1);
         let error = call_int_impl(handle, "grow", 1, 0).unwrap_err();
@@ -4127,7 +4298,7 @@ mod tests {
 
         // A module whose *initial* memory exceeds the limit fails to instantiate.
         let two_pages = r#"(module (memory (export "memory") 2))"#;
-        let error = load_impl(two_pages.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None, None).unwrap_err();
+        let error = load_impl(two_pages.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, 64 * 1024, DEFAULT_MAX_MODULE_BYTES, &[], None, None, false).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some(), "{error:#}");
         assert!(format!("{error:#}").contains("instantiate WebAssembly module"), "{error:#}");
     }
@@ -4165,7 +4336,7 @@ mod tests {
 
     #[test]
     fn invalid_wasm_is_rejected_as_a_load_failure() {
-        let error = load_impl(b"\0asm not really", DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
+        let error = load_impl(b"\0asm not really", DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None, false)
             .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{error:#}").contains("compile WebAssembly module"), "{error:#}");
@@ -4235,7 +4406,7 @@ mod tests {
 
     #[test]
     fn modules_with_imports_need_host_functions() {
-        let error = load_impl(IMPORT_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None)
+        let error = load_impl(IMPORT_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, 0, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_MAX_MODULE_BYTES, &[], None, None, false)
             .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some(), "{error:#}");
         let message = format!("{error:#}");
@@ -4257,7 +4428,7 @@ mod tests {
             &[],
             None,
             None,
-        )
+         false,)
         .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some(), "{error:#}");
         let message = format!("{error:#}");
@@ -4269,6 +4440,173 @@ mod tests {
     fn wasmtime_version_is_non_empty() {
         let v = wasmtime_version();
         assert!(!v.is_empty() && v != "unknown", "unexpected version: {v}");
+    }
+
+    #[test]
+    fn trap_includes_wasm_backtrace_with_function_names() {
+        let wat = r#"(module
+            (func $inner
+                unreachable)
+            (func $middle
+                call $inner)
+            (func (export "outer")
+                call $middle))"#;
+        let handle = load(wat.as_bytes());
+        let error = call_void_impl(handle, "outer").unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("wasm backtrace:"), "{rendered}");
+        assert!(rendered.contains("inner"), "{rendered}");
+        assert!(rendered.contains("middle"), "{rendered}");
+        assert!(rendered.contains("outer"), "{rendered}");
+        unload_impl(handle);
+    }
+
+    #[test]
+    fn debug_engine_is_isolated_from_release_engine() {
+        let rel = engine_for(1, false).unwrap();
+        let dbg = engine_for(1, true).unwrap();
+        assert!(!Engine::same(rel, dbg));
+        let rel_fast = engine_for(0, false).unwrap();
+        let dbg_fast = engine_for(0, true).unwrap();
+        assert!(!Engine::same(rel_fast, dbg_fast));
+    }
+
+    #[test]
+    fn cross_thread_cancel_aborts_untimed_unlimited_loop_promptly() {
+        let handle = load_impl(
+            TYPED_WAT.as_bytes(),
+            0, // unlimited fuel (FAST_ENGINE)
+            0, // no timeout -> epoch ticker stays parked
+            DEFAULT_MEMORY_LIMIT_BYTES,
+            DEFAULT_MAX_MODULE_BYTES,
+            &[],
+            None,
+            None,
+         false,)
+        .unwrap();
+        let worker = std::thread::spawn(move || call_int_impl(handle, "spin", 0, 0));
+        std::thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
+        assert!(cancel_impl(handle));
+        let error = worker.join().expect("worker must not panic").unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.downcast_ref::<CallCancelled>().is_some(), "{error:#}");
+        assert!(elapsed < Duration::from_secs(2), "cancel took too long: {elapsed:?}");
+        unload_impl(handle);
+    }
+
+    #[test]
+    fn staggered_concurrent_timeouts_fire_independently() {
+        let short_handle = load_impl(
+            TYPED_WAT.as_bytes(),
+            0,
+            40,
+            DEFAULT_MEMORY_LIMIT_BYTES,
+            DEFAULT_MAX_MODULE_BYTES,
+            &[],
+            None,
+            None,
+         false,)
+        .unwrap();
+        let long_handle = load_impl(
+            TYPED_WAT.as_bytes(),
+            0,
+            400,
+            DEFAULT_MEMORY_LIMIT_BYTES,
+            DEFAULT_MAX_MODULE_BYTES,
+            &[],
+            None,
+            None,
+         false,)
+        .unwrap();
+
+        let start = Instant::now();
+        let t_short = std::thread::spawn(move || (start.elapsed(), call_int_impl(short_handle, "spin", 0, 0)));
+        let t_long = std::thread::spawn(move || (start.elapsed(), call_int_impl(long_handle, "spin", 0, 0)));
+
+        let short_res = t_short.join().unwrap().1;
+        let short_elapsed = start.elapsed();
+        assert!(short_res.unwrap_err().downcast_ref::<CallTimeout>().is_some());
+        assert!(short_elapsed < Duration::from_millis(300), "short timeout starved: {short_elapsed:?}");
+
+        let long_res = t_long.join().unwrap().1;
+        let long_elapsed = start.elapsed();
+        assert!(long_res.unwrap_err().downcast_ref::<CallTimeout>().is_some());
+        assert!(long_elapsed >= Duration::from_millis(300), "long timeout fired early: {long_elapsed:?}");
+
+        unload_impl(short_handle);
+        unload_impl(long_handle);
+    }
+
+    #[test]
+    fn concurrent_aot_cache_compilation_is_race_free() {
+        let dir = std::env::temp_dir().join(format!("wasmcore-concurrent-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = TYPED_WAT.as_bytes().to_vec();
+
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let dir_c = dir.clone();
+            let bytes_c = bytes.clone();
+            threads.push(std::thread::spawn(move || {
+                let h = compile_impl(&bytes_c, DEFAULT_MAX_MODULE_BYTES, Some(&dir_c), false).unwrap();
+                let inst = instantiate_compiled_impl(
+                    h, 0, 0, DEFAULT_MEMORY_LIMIT_BYTES, &[], None
+                , false).unwrap();
+                assert_eq!(call_long_impl(inst, "mul64", 6, 7).unwrap(), 42);
+                unload_impl(inst);
+                release_compiled_impl(h);
+            }));
+        }
+        for t in threads {
+            t.join().expect("concurrent cache compile panicked");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_lifecycle_chaos_does_not_deadlock_or_crash() {
+        let mut threads = Vec::new();
+        for tid in 0..6 {
+            threads.push(std::thread::spawn(move || {
+                let h = load_impl(
+                    ADD_WAT.as_bytes(),
+                    DEFAULT_FUEL_PER_CALL,
+                    200,
+                    DEFAULT_MEMORY_LIMIT_BYTES,
+                    DEFAULT_MAX_MODULE_BYTES,
+                    &[],
+                    None,
+                    None,
+                 false,)
+                .unwrap();
+                for iter in 0..25 {
+                    let _ = call_int_impl(h, "add", tid, iter);
+                    if iter % 7 == 0 {
+                        let _ = reload_impl(
+                            h,
+                            ADD_PLUS_100_WAT.as_bytes(),
+                            DEFAULT_FUEL_PER_CALL,
+                            200,
+                            DEFAULT_MEMORY_LIMIT_BYTES,
+                            DEFAULT_MAX_MODULE_BYTES,
+                            &[],
+                            None,
+                            None,
+                         false,);
+                    }
+                    if iter % 5 == 0 {
+                        let _ = cancel_impl(h);
+                    }
+                }
+                unload_impl(h);
+                unload_impl(h); // double unload must be safe
+                assert!(call_int_impl(h, "add", 1, 2).is_err());
+            }));
+        }
+        for t in threads {
+            t.join().expect("lifecycle chaos thread panicked");
+        }
     }
 
     #[test]
@@ -4383,7 +4721,7 @@ mod tests {
 
     #[test]
     fn compiled_modules_can_be_instantiated_many_times() {
-        let compiled = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None).unwrap();
+        let compiled = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None, false).unwrap();
         assert!(compiled > 0);
 
         let first = instantiate_compiled_impl(
@@ -4393,7 +4731,7 @@ mod tests {
             DEFAULT_MEMORY_LIMIT_BYTES,
             &[],
             None,
-        )
+         false,)
         .unwrap();
         let second = instantiate_compiled_impl(
             compiled,
@@ -4402,7 +4740,7 @@ mod tests {
             DEFAULT_MEMORY_LIMIT_BYTES,
             &[],
             None,
-        )
+         false,)
         .unwrap();
         assert_ne!(first, second);
         assert_ne!(first, compiled);
@@ -4420,7 +4758,7 @@ mod tests {
             DEFAULT_MEMORY_LIMIT_BYTES,
             &[],
             None,
-        )
+         false,)
         .unwrap_err();
         assert!(format!("{:#}", error).contains("compiled module handle"), "{error:#}");
         // Releasing twice is harmless.
@@ -4430,15 +4768,15 @@ mod tests {
         unload_impl(second);
 
         // Invalid wasm is rejected at compile time as a load failure; valid handles release cleanly.
-        let error = compile_impl(b"not wasm", DEFAULT_MAX_MODULE_BYTES, None).unwrap_err();
+        let error = compile_impl(b"not wasm", DEFAULT_MAX_MODULE_BYTES, None, false).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
-        let valid = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None).unwrap();
+        let valid = compile_impl(ADD_WAT.as_bytes(), DEFAULT_MAX_MODULE_BYTES, None, false).unwrap();
         release_compiled_impl(valid);
     }
 
     #[test]
     fn max_module_bytes_is_enforced_at_compile_time() {
-        let error = compile_impl(ADD_WAT.as_bytes(), 8, None).unwrap_err();
+        let error = compile_impl(ADD_WAT.as_bytes(), 8, None, false).unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{:#}", error).contains("too large"), "{error:#}");
 
@@ -4451,12 +4789,12 @@ mod tests {
             &[],
             None,
             None,
-        )
+         false,)
         .unwrap_err();
         assert!(error.downcast_ref::<LoadFailure>().is_some());
         assert!(format!("{:#}", error).contains("too large"), "{error:#}");
 
-        let compiled = compile_impl(ADD_WAT.as_bytes(), 1024, None).unwrap();
+        let compiled = compile_impl(ADD_WAT.as_bytes(), 1024, None, false).unwrap();
         release_compiled_impl(compiled);
         let loaded = load_impl(
             ADD_WAT.as_bytes(),
@@ -4467,7 +4805,7 @@ mod tests {
             &[],
             None,
             None,
-        )
+         false,)
         .unwrap();
         assert_eq!(call_int_impl(loaded, "add", 1, 2).unwrap(), 3);
         unload_impl(loaded);

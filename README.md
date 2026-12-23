@@ -1,6 +1,23 @@
-# WasmCore
+<p align="center">
+  <img src="java-lib/src/main/resources/assets/wasmcore/icon.png" alt="WasmCore project icon" width="128" height="128">
+</p>
 
-Standalone Java 21 library mod that lets Minecraft mods load, execute, and hot-reload WebAssembly (`.wasm`) modules safely without shipping native libraries or writing JNI.
+<h1 align="center">WasmCore</h1>
+
+<p align="center"><strong>Run WebAssembly in Minecraft mods from Java 21.</strong></p>
+
+<p align="center">
+  Fabric · Quilt · NeoForge · Forge
+</p>
+
+<p align="center">
+  <a href="#3-minute-quickstart">Quickstart</a> ·
+  <a href="#try-the-fabric-demo">Fabric demo</a> ·
+  <a href="#api-reference">API reference</a> ·
+  <a href="#benchmarks">Benchmarks</a>
+</p>
+
+Load, call, and hot-reload WebAssembly modules from your mod. WasmCore bundles Wasmtime and the JNI bridge in a single library JAR.
 
 - **Universal JAR (`wasmcore`):** works on **Fabric, Quilt, NeoForge, and Forge** (zero Minecraft or loader compile dependencies; also usable as a plain Java 21 library).
 - **Native runtime:** Rust `cdylib` (`mc_wasm_runtime`) embedding [Wasmtime](https://wasmtime.dev) via JNI using opaque `long` handles.
@@ -122,6 +139,12 @@ A failed call never corrupts the module: it stays usable and the next call start
 
 ---
 
+## Try the Fabric demo
+
+The [Fabric example](examples/fabric-mod/) launches a Minecraft 1.21.4 dev client. Open a single-player test world and enter `/wasmadd 10 32` in chat. The mod runs the WebAssembly export and prints `wasm add(10, 32) = 42`.
+
+The example also includes `/wasmterrain` and `/wasmreload`. The [demo setup](examples/fabric-mod/README.md#usage) covers launching the client and installing the optional terrain module.
+
 ## API Reference
 
 Only types in `dev.wasmcore` are public. `dev.wasmcore.internal.*` is internal and unsupported.
@@ -189,6 +212,8 @@ Depend on mod id `wasmcore` and use `mavenLocal()` (or your Maven repository) pl
 - **Host callbacks:** missing imports fail instantiation with `WasmLoadException`. Exceptions thrown inside callbacks trap the guest and surface as `WasmHostException`. Re-entrant calls back into the same `WasmModule` are rejected with `IllegalStateException`.
 - **Byte-buffer ABI (`callBytes`):** guest exports `memory`, `wasmcore_alloc(len: i32) -> i32` (for non-empty input), and target `(ptr: i32, len: i32) -> i64` returning `(ptr << 32) | len`. Direct `ByteBuffer`s must be writable on output and non-heap. See [example-wasm/src/lib.rs](example-wasm/src/lib.rs).
 - **WASI Preview 1 (`wasm32-wasip1`):** opt-in via `WasmModuleOptions.withWasi(...)`. Filesystem and network calls return `EBADF`/`ENOSYS`. See [example-wasi/src/main.rs](example-wasi/src/main.rs).
+- **SIMD128 & determinism:** Guests can opt in to SIMD128 when compiling (`RUSTFLAGS="-C target-feature=+simd128"` for Rust, `-msimd128` for C/C++); note that older CPUs without the required host SIMD instructions may not support it cleanly. Avoid enabling `relaxed_simd` for deterministic workloads (worldgen, geology, physics), since floating-point results can vary across CPU architectures.
+- **Debugging guest traps:** Traps automatically include a capped WebAssembly backtrace (`name` custom section when present). For unstripped debug `.wasm` builds, enable `WasmModuleOptions.withDebugInfo(true)` (uses an isolated debug engine and separate AOT cache entries).
 
 ---
 

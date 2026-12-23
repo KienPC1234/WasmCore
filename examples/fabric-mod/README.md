@@ -7,9 +7,9 @@ bytecode for Minecraft 1.21.4.
 Standalone Fabric mod demonstrating:
 
 - Depending on `dev.wasmcore:wasmcore:1.0.0` via `modImplementation` + Jar-in-Jar (`include`).
-- Loading a WebAssembly module (WAT bytes) with fuel limit, timeout, memory limit, and opt-in `WasiOptions`.
-- Registering `/wasmadd <a> <b>` to execute the guest function safely.
-- Closing the module cleanly on `ServerLifecycleEvents.SERVER_STOPPING`.
+- Loading an inline WebAssembly module with fuel, timeout and memory limits.
+- Running WebAssembly from chat commands.
+- Loading and hot-reloading a terrain generator from the Fabric config directory.
 
 ## Usage
 
@@ -19,9 +19,25 @@ Standalone Fabric mod demonstrating:
    ./gradlew :java-lib:publishToMavenLocal
    ```
 
-2. Build or launch the Fabric example mod (using a local Gradle installation or the repository wrapper):
+2. Launch the Fabric dev client from the same directory:
 
    ```bash
-   cd examples/fabric-mod
-   ../../gradlew build
+   ./gradlew -p examples/fabric-mod runClient
    ```
+
+   In Windows PowerShell, run `.\gradlew.bat -p examples/fabric-mod runClient`.
+
+3. Create or open a single-player test world and run `/wasmadd 10 32` in chat. The expected result is `wasm add(10, 32) = 42`.
+
+### Terrain and hot reload
+
+Build and install the optional terrain module from the repository root:
+
+```bash
+./gradlew :benchmarks:buildTerrainWasm
+mkdir -p examples/fabric-mod/run/config/wasmcore
+cp benchmarks/terrain-wasm/target/wasm32-unknown-unknown/release/terrain_wasm.wasm \
+  examples/fabric-mod/run/config/wasmcore/
+```
+
+Enable commands in a disposable test world. `/wasmterrain` places generated blocks in the chunk around you. Use `/wasmreload` after replacing the `.wasm` file.

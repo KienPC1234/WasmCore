@@ -55,7 +55,8 @@ public final class WasmModuleOptions {
             DEFAULT_MAX_MODULE_BYTES,
             List.of(),
             null,
-            null);
+            null,
+            false);
 
     /** Default wall-clock timeout for {@link #trustedCompute()}: 5 seconds. */
     private static final long TRUSTED_COMPUTE_TIMEOUT_MS = 5_000L;
@@ -76,7 +77,8 @@ public final class WasmModuleOptions {
             DEFAULT_MAX_MODULE_BYTES,
             List.of(),
             null,
-            null);
+            null,
+            false);
 
     private static final WasmModuleOptions SANDBOXED = new WasmModuleOptions(
             SANDBOXED_FUEL_LIMIT,
@@ -85,7 +87,8 @@ public final class WasmModuleOptions {
             DEFAULT_MAX_MODULE_BYTES,
             List.of(),
             null,
-            null);
+            null,
+            false);
 
     private final long fuelLimit;
     private final long memoryLimitBytes;
@@ -94,6 +97,7 @@ public final class WasmModuleOptions {
     private final List<HostFunctionBinding> hostFunctions;
     private final WasiOptions wasiOptions;
     private final Path cacheDirectory;
+    private final boolean debugInfo;
 
     private WasmModuleOptions(
             long fuelLimit,
@@ -102,7 +106,8 @@ public final class WasmModuleOptions {
             long maxModuleBytes,
             List<HostFunctionBinding> hostFunctions,
             WasiOptions wasiOptions,
-            Path cacheDirectory) {
+            Path cacheDirectory,
+            boolean debugInfo) {
         this.fuelLimit = fuelLimit;
         this.memoryLimitBytes = memoryLimitBytes;
         this.timeoutMillis = timeoutMillis;
@@ -110,6 +115,7 @@ public final class WasmModuleOptions {
         this.hostFunctions = hostFunctions;
         this.wasiOptions = wasiOptions;
         this.cacheDirectory = cacheDirectory;
+        this.debugInfo = debugInfo;
     }
 
     /**
@@ -225,13 +231,35 @@ public final class WasmModuleOptions {
                 .toAbsolutePath()
                 .normalize();
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, normalized);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, normalized, debugInfo);
     }
 
     /** Disables on-disk AOT caching. */
     public WasmModuleOptions withoutCacheDirectory() {
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, null);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, null, debugInfo);
+    }
+
+    /**
+     * Returns whether opt-in Wasmtime debug info and detailed trap backtraces are enabled.
+     * Defaults to {@code false} for best release performance.
+     */
+    public boolean debugInfo() {
+        return debugInfo;
+    }
+
+    /**
+     * Enables or disables opt-in Wasmtime debug info for unstripped debug {@code .wasm}
+     * builds. Uses a dedicated engine and separate AOT cache entries so release caches
+     * are never contaminated.
+     *
+     * @param debugInfo {@code true} to enable debug info and detailed backtraces
+     * @return updated options (this instance is not modified)
+     */
+    public WasmModuleOptions withDebugInfo(boolean debugInfo) {
+        return new WasmModuleOptions(
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes,
+                hostFunctions, wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**
@@ -245,7 +273,7 @@ public final class WasmModuleOptions {
     public WasmModuleOptions withWasi(WasiOptions wasiOptions) {
         Objects.requireNonNull(wasiOptions, "wasiOptions");
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**
@@ -255,7 +283,7 @@ public final class WasmModuleOptions {
      */
     public WasmModuleOptions withoutWasi() {
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, null, cacheDirectory);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, null, cacheDirectory, debugInfo);
     }
 
     /**
@@ -269,7 +297,7 @@ public final class WasmModuleOptions {
         if (fuelLimit <= 0) {
             throw new IllegalArgumentException("fuelLimit must be positive, got " + fuelLimit);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**
@@ -278,7 +306,7 @@ public final class WasmModuleOptions {
      */
     public WasmModuleOptions withUnlimitedFuel() {
         return new WasmModuleOptions(0, memoryLimitBytes, timeoutMillis, maxModuleBytes,
-                hostFunctions, wasiOptions, cacheDirectory);
+                hostFunctions, wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**
@@ -297,7 +325,7 @@ public final class WasmModuleOptions {
             throw new IllegalArgumentException("memoryLimitBytes must be between 1 and "
                     + MAX_MEMORY_LIMIT_BYTES + ", got " + memoryLimitBytes);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**
@@ -339,7 +367,7 @@ public final class WasmModuleOptions {
         if (timeoutMillis < 0) {
             throw new IllegalArgumentException("timeoutMillis must not be negative, got " + timeoutMillis);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**
@@ -357,7 +385,7 @@ public final class WasmModuleOptions {
         if (maxModuleBytes <= 0) {
             throw new IllegalArgumentException("maxModuleBytes must be positive, got " + maxModuleBytes);
         }
-        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions, wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**
@@ -373,7 +401,7 @@ public final class WasmModuleOptions {
         updated.addAll(hostFunctions);
         updated.add(binding);
         return new WasmModuleOptions(
-                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, List.copyOf(updated), wasiOptions, cacheDirectory);
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, List.copyOf(updated), wasiOptions, cacheDirectory, debugInfo);
     }
 
     /**

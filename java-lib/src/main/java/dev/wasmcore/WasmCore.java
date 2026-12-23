@@ -176,7 +176,8 @@ public final class WasmCore {
                 wasi != null && wasi.allowRandom(),
                 wasi == null ? null : wasi.onStdout().orElse(null),
                 wasi == null ? null : wasi.onStderr().orElse(null),
-                options.cacheDirectory().map(Path::toString).orElse(null));
+                options.cacheDirectory().map(Path::toString).orElse(null),
+                options.debugInfo());
         return new WasmModule(wasmPath, handle, options);
     }
 
@@ -263,7 +264,8 @@ public final class WasmCore {
         long compiledHandle = NativeBindings.compile(
                 wasmBytes,
                 options.maxModuleBytes(),
-                options.cacheDirectory().map(Path::toString).orElse(null));
+                options.cacheDirectory().map(Path::toString).orElse(null),
+                options.debugInfo());
         return new CompiledModule(compiledHandle);
     }
 

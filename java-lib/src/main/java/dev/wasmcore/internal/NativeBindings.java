@@ -60,7 +60,8 @@ public final class NativeBindings {
             boolean wasiAllowRandom,
             Object wasiOnStdout,
             Object wasiOnStderr,
-            String cacheDir);
+            String cacheDir,
+            boolean debugInfo);
 
     /**
      * Compiles {@code wasmBytes} and atomically swaps it into the slot behind
@@ -103,7 +104,8 @@ public final class NativeBindings {
             boolean wasiAllowRandom,
             Object wasiOnStdout,
             Object wasiOnStderr,
-            String cacheDir);
+            String cacheDir,
+            boolean debugInfo);
 
     /**
      * Compiles a module without instantiating it and returns a compiled-module handle
@@ -112,14 +114,15 @@ public final class NativeBindings {
      * @param wasmBytes      the WebAssembly binary (or WAT text)
      * @param maxModuleBytes maximum accepted module size in bytes
      * @param cacheDir       optional disk AOT cache directory (nullable)
+     * @param debugInfo      whether to compile with debug info and detailed backtraces
      * @return a positive compiled-module handle, or {@code 0} if an exception was thrown
      */
-    public static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir);
+    public static native long compile(byte[] wasmBytes, long maxModuleBytes, String cacheDir, boolean debugInfo);
 
     /**
      * Instantiates a fresh, independent module from a compiled-module handle.
      *
-     * @param compiledHandle   handle returned by {@link #compile(byte[], long, String)}
+     * @param compiledHandle   handle returned by {@link #compile(byte[], long, String, boolean)}
      * @param fuelLimit        per-call fuel budget, or zero for unlimited fuel
      * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
      * @param memoryLimitBytes linear-memory limit in bytes
@@ -149,7 +152,8 @@ public final class NativeBindings {
             boolean wasiAllowClock,
             boolean wasiAllowRandom,
             Object wasiOnStdout,
-            Object wasiOnStderr);
+            Object wasiOnStderr,
+            boolean debugInfo);
 
     /**
      * Returns the fuel consumed by the most recent guest call on {@code handle}.
@@ -178,7 +182,7 @@ public final class NativeBindings {
     /**
      * Releases a compiled-module handle. Instances already created from it keep working.
      *
-     * @param compiledHandle handle returned by {@link #compile(byte[], long, String)}
+     * @param compiledHandle handle returned by {@link #compile(byte[], long, String, boolean)}
      */
     public static native void releaseCompiled(long compiledHandle);
 

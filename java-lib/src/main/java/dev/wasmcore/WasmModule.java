@@ -504,6 +504,20 @@ public final class WasmModule implements AutoCloseable {
     }
 
     /**
+     * Returns the current size of the module's exported linear memory in 64 KiB
+     * WebAssembly pages. Reflects {@code memory.grow} and {@link #hotReload()}.
+     *
+     * @return memory size in 64 KiB pages
+     * @throws WasmExecutionException if the module has no exported {@code memory} or the
+     *                                handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     */
+    public long memoryPages() {
+        return memorySizeBytes() / 65_536L;
+    }
+
+    /**
      * Calls the guest's {@code wasmcore_alloc(size) -> ptr} allocator and returns the wasm
      * pointer to a writable region of {@code size} bytes.
      *
@@ -738,7 +752,8 @@ public final class WasmModule implements AutoCloseable {
                 wasi != null && wasi.allowRandom(),
                 wasi == null ? null : wasi.onStdout().orElse(null),
                 wasi == null ? null : wasi.onStderr().orElse(null),
-                options.cacheDirectory().map(Path::toString).orElse(null)));
+                options.cacheDirectory().map(Path::toString).orElse(null),
+                options.debugInfo()));
     }
 
     /**
