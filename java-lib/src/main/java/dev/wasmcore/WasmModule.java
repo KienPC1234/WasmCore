@@ -7,6 +7,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -14,9 +15,11 @@ import java.util.function.Supplier;
 /**
  * A loaded WebAssembly module backed by a native WasmCore handle.
  *
- * <p>Instances are created by {@link WasmCore#loadModule(Path)} or
- * {@link WasmCore#loadModule(Path, WasmModuleOptions)} and own a native resource, so
- * they must be closed (preferably with try-with-resources):
+ * <p>Instances are created by {@link WasmCore#loadModule(Path)},
+ * {@link WasmCore#loadModule(byte[])}, {@link WasmCore#loadModule(Path, WasmModuleOptions)},
+ * {@link WasmCore#loadModule(byte[], WasmModuleOptions)} or
+ * {@link CompiledModule#newInstance(WasmModuleOptions)} and own a native resource, so they
+ * must be closed (preferably with try-with-resources):
  * <pre>{@code
  * try (WasmModule module = WasmCore.loadModule(path)) {
  *     module.callInt("add", 10, 32);
@@ -26,16 +29,29 @@ import java.util.function.Supplier;
  *
  * <h2>Thread safety</h2>
  * <p>A module may be shared between threads. Calls on the same module are serialized
- * by the native per-instance lock; calls on different modules run concurrently.
+ * by the native per-instance lock; calls on different modules (including different
+ * instances created from the same {@link CompiledModule}) run concurrently.
  * {@link #hotReload()} and {@link #close()} wait for in-flight calls on the same
  * module to finish. Closing a module while another thread is calling it is safe but
  * racy by nature: the in-flight call may complete or fail with a
- * {@link WasmExecutionException} for the now-unknown handle.
+ * {@link WasmExecutionException} for the now-unknown handle. {@link #cancel()} is
+ * thread-safe and does not wait for the call.
  *
- * <h2>Fuel and traps</h2>
- * <p>Every call receives a fresh fuel budget ({@link WasmModuleOptions#fuelLimit()}).
- * Guest traps, host-function failures and fuel exhaustion are reported as
- * {@link WasmExecutionException}; the module remains usable afterwards.
+ * <h2>Limits, timeouts and typed failures</h2>
+ * <p>Every call receives a fresh fuel budget ({@link WasmModuleOptions#fuelLimit()}),
+ * wall-clock deadline ({@link WasmModuleOptions#timeoutMillis()}) and shares the
+ * module's linear-memory limit ({@link WasmModuleOptions#memoryLimitBytes()}).
+ * Failures are reported as specific {@link WasmExecutionException} subclasses:
+ * <ul>
+ *   <li>{@link WasmFuelExhaustedException} – fuel budget exhausted,</li>
+ *   <li>{@link WasmTimeoutException} – wall-clock timeout elapsed,</li>
+ *   <li>{@link WasmCancelledException} – cancelled via {@link #cancel()},</li>
+ *   <li>{@link WasmHostException} – a Java host callback threw,</li>
+ *   <li>{@link WasmTrapException} – any other guest trap (see
+ *       {@link WasmTrapException#kind()}).</li>
+ * </ul>
+ * A failed call never corrupts the module: it remains usable and the next call starts
+ * with a fresh budget and deadline.
  *
  * <h2>Re-entrancy</h2>
  * <p>A host function runs on the thread that is executing its module. Calling back
@@ -56,19 +72,80 @@ public final class WasmModule implements AutoCloseable {
     private static final ThreadLocal<Set<Long>> ACTIVE_HANDLES =
             ThreadLocal.withInitial(HashSet::new);
 
+    /** File this module was loaded from and reloads from, or {@code null} for in-memory modules. */
     private final Path wasmPath;
     private final WasmModuleOptions options;
     private final HostBindings hostBindings;
     private final AtomicLong handle;
 
     WasmModule(Path wasmPath, long handle, WasmModuleOptions options) {
-        this.wasmPath = Objects.requireNonNull(wasmPath, "wasmPath");
+        this.wasmPath = wasmPath == null ? null : wasmPath.toAbsolutePath().normalize();
         this.options = Objects.requireNonNull(options, "options");
         this.hostBindings = HostBindings.of(options.hostFunctions());
         if (handle == CLOSED) {
             throw new IllegalArgumentException("handle must not be 0");
         }
         this.handle = new AtomicLong(handle);
+    }
+
+    // ------------------------------------------------------------------
+    // Function calls
+    // ------------------------------------------------------------------
+
+    /**
+     * Calls an exported function with signature {@code () -> ()}.
+     *
+     * @param funcName name of the exported function
+     * @throws WasmExecutionException if the export is missing, has a different signature,
+     *                                traps, a host function fails, or the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code funcName} is {@code null}
+     */
+    public void callVoid(String funcName) {
+        Objects.requireNonNull(funcName, "funcName");
+        long current = requireOpenHandle();
+        guarded(current, "callVoid", () -> {
+            NativeBindings.callVoid(current, funcName);
+            return null;
+        });
+    }
+
+    /**
+     * Calls an exported function with signature {@code () -> i32}.
+     *
+     * @param funcName name of the exported function
+     * @return the {@code i32} result
+     * @throws WasmExecutionException if the export is missing, has a different signature,
+     *                                traps, runs out of fuel/time, a host function fails, or
+     *                                the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code funcName} is {@code null}
+     */
+    public int callInt(String funcName) {
+        Objects.requireNonNull(funcName, "funcName");
+        long current = requireOpenHandle();
+        return guarded(current, "callInt", () -> NativeBindings.callInt0(current, funcName));
+    }
+
+    /**
+     * Calls an exported function with signature {@code (i32) -> i32}.
+     *
+     * @param funcName name of the exported function
+     * @param a        the {@code i32} argument
+     * @return the {@code i32} result
+     * @throws WasmExecutionException if the export is missing, has a different signature,
+     *                                traps, runs out of fuel/time, a host function fails, or
+     *                                the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code funcName} is {@code null}
+     */
+    public int callInt(String funcName, int a) {
+        Objects.requireNonNull(funcName, "funcName");
+        long current = requireOpenHandle();
+        return guarded(current, "callInt", () -> NativeBindings.callInt1(current, funcName, a));
     }
 
     /**
@@ -79,7 +156,7 @@ public final class WasmModule implements AutoCloseable {
      * @param b        second {@code i32} argument
      * @return the {@code i32} result
      * @throws WasmExecutionException if the export is missing, has a different signature,
-     *                                traps, runs out of fuel, a host function fails, or
+     *                                traps, runs out of fuel/time, a host function fails, or
      *                                the handle is no longer loaded
      * @throws IllegalStateException  if this module has been closed or is already
      *                                executing on the calling thread
@@ -99,7 +176,7 @@ public final class WasmModule implements AutoCloseable {
      * @param b        second {@code i64} argument
      * @return the {@code i64} result
      * @throws WasmExecutionException if the export is missing, has a different signature,
-     *                                traps, runs out of fuel, a host function fails, or
+     *                                traps, runs out of fuel/time, a host function fails, or
      *                                the handle is no longer loaded
      * @throws IllegalStateException  if this module has been closed or is already
      *                                executing on the calling thread
@@ -119,7 +196,7 @@ public final class WasmModule implements AutoCloseable {
      * @param b        second {@code f64} argument
      * @return the {@code f64} result
      * @throws WasmExecutionException if the export is missing, has a different signature,
-     *                                traps, runs out of fuel, a host function fails, or
+     *                                traps, runs out of fuel/time, a host function fails, or
      *                                the handle is no longer loaded
      * @throws IllegalStateException  if this module has been closed or is already
      *                                executing on the calling thread
@@ -147,6 +224,94 @@ public final class WasmModule implements AutoCloseable {
         return guarded(current, "hasExport", () -> NativeBindings.hasExport(current, name));
     }
 
+    // ------------------------------------------------------------------
+    // Linear memory helpers
+    // ------------------------------------------------------------------
+
+    /**
+     * Copies bytes out of the module's exported linear memory ({@code memory}).
+     *
+     * @param offset wasm pointer (unsigned 32-bit address) to start reading at; values
+     *               above 2 GiB may appear negative as Java {@code int}s
+     * @param length number of bytes to read (must not be negative)
+     * @return a new array with the bytes
+     * @throws WasmExecutionException if the module has no exported {@code memory}, the range
+     *                                is out of bounds, or the handle is no longer loaded
+     * @throws IllegalArgumentException if {@code length} is negative
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     */
+    public byte[] readMemory(int offset, int length) {
+        if (length < 0) {
+            throw new IllegalArgumentException("length must not be negative, got " + length);
+        }
+        long current = requireOpenHandle();
+        return guarded(current, "readMemory", () -> NativeBindings.readMemory(current, offset, length));
+    }
+
+    /**
+     * Copies bytes into the module's exported linear memory ({@code memory}).
+     *
+     * @param offset wasm pointer (unsigned 32-bit address) to start writing at
+     * @param data   bytes to write
+     * @throws WasmExecutionException if the module has no exported {@code memory}, the range
+     *                                is out of bounds, or the handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     * @throws NullPointerException   if {@code data} is {@code null}
+     */
+    public void writeMemory(int offset, byte[] data) {
+        Objects.requireNonNull(data, "data");
+        long current = requireOpenHandle();
+        guarded(current, "writeMemory", () -> {
+            NativeBindings.writeMemory(current, offset, data);
+            return null;
+        });
+    }
+
+    /**
+     * Returns the current size of the module's exported linear memory in bytes.
+     *
+     * @return memory size in bytes (multiple of the 64 KiB wasm page size)
+     * @throws WasmExecutionException if the module has no exported {@code memory} or the
+     *                                handle is no longer loaded
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     */
+    public long memorySizeBytes() {
+        long current = requireOpenHandle();
+        return guarded(current, "memorySizeBytes", () -> NativeBindings.memorySize(current));
+    }
+
+    /**
+     * Calls the guest's {@code wasmcore_alloc(size) -> ptr} allocator and returns the wasm
+     * pointer to a writable region of {@code size} bytes.
+     *
+     * <p>Combine with {@link #writeMemory(int, byte[])} / {@link #readMemory(int, int)} to
+     * implement custom ABIs (for example passing strings or structs to the guest). The
+     * allocator call itself consumes fuel/time like any other guest call.
+     *
+     * @param size number of bytes to reserve (must not be negative)
+     * @return the wasm pointer returned by the guest allocator
+     * @throws WasmExecutionException if the module has no {@code wasmcore_alloc} export, the
+     *                                allocator traps or runs out of fuel/time, or the handle
+     *                                is no longer loaded
+     * @throws IllegalArgumentException if {@code size} is negative
+     * @throws IllegalStateException  if this module has been closed or is already
+     *                                executing on the calling thread
+     */
+    public int allocate(int size) {
+        if (size < 0) {
+            throw new IllegalArgumentException("size must not be negative, got " + size);
+        }
+        long current = requireOpenHandle();
+        return guarded(current, "allocate", () -> NativeBindings.allocate(current, size));
+    }
+
+    // ------------------------------------------------------------------
+    // Byte-buffer calls
+    // ------------------------------------------------------------------
+
     /**
      * Calls an exported byte-buffer function with signature {@code (i32, i32) -> i64},
      * returning the output as a new Java array.
@@ -161,7 +326,7 @@ public final class WasmModule implements AutoCloseable {
      * @param input    bytes copied into guest memory for the call (may be empty)
      * @return a fresh Java array containing the output bytes
      * @throws WasmExecutionException if the module lacks the required exports, the
-     *                                function traps, runs out of fuel, a host function
+     *                                function traps, runs out of fuel/time, a host function
      *                                fails, returns an out-of-bounds buffer, or the handle
      *                                is no longer loaded
      * @throws IllegalStateException  if this module has been closed or is already
@@ -242,34 +407,99 @@ public final class WasmModule implements AutoCloseable {
         });
     }
 
+    // ------------------------------------------------------------------
+    // Hot reload and lifecycle
+    // ------------------------------------------------------------------
+
     /**
      * Re-reads the module file from disk and atomically swaps the running instance
      * behind this module's handle, re-applying this module's {@link WasmModuleOptions}
-     * (fuel budget and host-function bindings).
+     * (limits, timeout, memory limit, size limit and host-function bindings).
      *
      * <p>This module object and its handle stay the same; only the guest code, memory
      * and globals are replaced. The new binary is compiled before the existing instance
-     * is touched, so if compilation or instantiation fails a
-     * {@link WasmExecutionException} is thrown and the previously loaded instance keeps
-     * running unchanged.
+     * is touched, and in-flight calls on this module are allowed to finish on the old
+     * instance first. If compilation or instantiation fails a {@link WasmLoadException}
+     * is thrown and the previously loaded instance keeps running unchanged.
+     *
+     * <p>Only modules loaded from a file can use this method; for modules created from
+     * memory ({@link WasmCore#loadModule(byte[])}, {@link CompiledModule}) use
+     * {@link #hotReload(byte[])}.
      *
      * @return {@code true} if the instance was swapped; {@code false} if the native
      *         handle was no longer loaded (for example it was unloaded elsewhere)
-     * @throws WasmExecutionException if the file cannot be read or the new bytes are not
-     *                                a valid instantiable WebAssembly module
-     * @throws IllegalStateException  if this module has been closed or is already
-     *                                executing on the calling thread
+     * @throws WasmLoadException     if the file cannot be read or the new bytes are not a
+     *                               valid instantiable WebAssembly module
+     * @throws IllegalStateException if this module has been closed, is already executing on
+     *                               the calling thread, or was not loaded from a file
      */
     public boolean hotReload() {
         long current = requireOpenHandle();
-        byte[] wasmBytes = WasmCore.readModuleBytes(wasmPath);
+        if (wasmPath == null) {
+            throw new IllegalStateException("WasmModule was not loaded from a file (" + sourceLabel()
+                    + "); use hotReload(byte[] wasmBytes) or load from a Path to use hotReload()");
+        }
+        return reloadFromBytes(current, WasmCore.readModuleBytes(wasmPath));
+    }
+
+    /**
+     * Atomically swaps the running instance behind this module's handle with a new
+     * binary supplied in memory, re-applying this module's {@link WasmModuleOptions}.
+     *
+     * <p>Works for file-backed and in-memory modules. The byte array is not retained.
+     * Semantics are otherwise identical to {@link #hotReload()}: in-flight calls finish
+     * on the old instance, compilation happens before the swap, and a failed load leaves
+     * the old instance untouched.
+     *
+     * @param wasmBytes the replacement WebAssembly binary (or WAT text)
+     * @return {@code true} if the instance was swapped; {@code false} if the native
+     *         handle was no longer loaded
+     * @throws WasmLoadException     if the bytes are too large or are not a valid
+     *                               instantiable WebAssembly module
+     * @throws IllegalStateException if this module has been closed or is already executing
+     *                               on the calling thread
+     * @throws NullPointerException  if {@code wasmBytes} is {@code null}
+     */
+    public boolean hotReload(byte[] wasmBytes) {
+        Objects.requireNonNull(wasmBytes, "wasmBytes");
+        long current = requireOpenHandle();
+        return reloadFromBytes(current, wasmBytes);
+    }
+
+    private boolean reloadFromBytes(long current, byte[] wasmBytes) {
         return guarded(current, "hotReload", () -> NativeBindings.reload(
                 current,
                 wasmBytes,
                 options.fuelLimit(),
+                options.timeoutMillis(),
+                options.memoryLimitBytes(),
+                options.maxModuleBytes(),
                 hostBindings.modules(),
                 hostBindings.names(),
                 hostBindings.callbacks()));
+    }
+
+    /**
+     * Requests cancellation of the call currently running on this module, if any.
+     *
+     * <p>This method is thread-safe and non-blocking: call it from another thread while a
+     * call is in progress. The running call is interrupted by the epoch callback within
+     * roughly 10 ms and fails with {@link WasmCancelledException}. Cancellation is only
+     * noticed while guest code is executing, not while a Java host function is running.
+     *
+     * <p>A request made while no call is running is harmless: the flag is cleared at the
+     * start of the next call. Cancelling the module from inside one of its own host
+     * functions is allowed and cancels that call once the callback returns to the guest.
+     * The module stays usable after a cancelled call.
+     *
+     * @throws IllegalStateException  if this module has been closed
+     * @throws WasmExecutionException if the native handle was unloaded concurrently
+     */
+    public void cancel() {
+        long current = requireOpenHandle();
+        if (!NativeBindings.cancel(current)) {
+            throw new WasmExecutionException("unknown or already unloaded module handle: " + current);
+        }
     }
 
     /**
@@ -298,15 +528,6 @@ public final class WasmModule implements AutoCloseable {
     }
 
     /**
-     * Returns the options this module was loaded with (fuel budget and host bindings).
-     *
-     * @return the module options
-     */
-    public WasmModuleOptions options() {
-        return options;
-    }
-
-    /**
      * Returns whether this module has been closed.
      *
      * @return {@code true} after {@link #close()} has been called
@@ -327,18 +548,34 @@ public final class WasmModule implements AutoCloseable {
     }
 
     /**
-     * Returns the absolute path this module was loaded from and reloads from.
+     * Returns the options this module was loaded with (fuel budget, timeout, memory
+     * limit, maximum module size and host bindings).
      *
-     * @return the module file path
+     * @return the module options
      */
-    public Path path() {
-        return wasmPath;
+    public WasmModuleOptions options() {
+        return options;
+    }
+
+    /**
+     * Returns the absolute path this module was loaded from and reloads from, or an empty
+     * {@link Optional} when the module was loaded from memory ({@code byte[]} or a
+     * {@link CompiledModule}).
+     *
+     * @return the module file path, if the module is file-backed
+     */
+    public Optional<Path> path() {
+        return Optional.ofNullable(wasmPath);
+    }
+
+    private String sourceLabel() {
+        return wasmPath != null ? wasmPath.toString() : "<in-memory module>";
     }
 
     private long requireOpenHandle() {
         long current = handle.get();
         if (current == CLOSED) {
-            throw new IllegalStateException("WasmModule is closed: " + wasmPath);
+            throw new IllegalStateException("WasmModule is closed: " + sourceLabel());
         }
         return current;
     }
@@ -367,7 +604,7 @@ public final class WasmModule implements AutoCloseable {
     @Override
     public String toString() {
         long current = handle.get();
-        return "WasmModule[path=" + wasmPath + ", "
+        return "WasmModule[source=" + sourceLabel() + ", "
                 + (current == CLOSED ? "closed" : "handle=" + current) + "]";
     }
 }

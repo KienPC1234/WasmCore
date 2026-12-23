@@ -1,46 +1,81 @@
 package dev.wasmcore;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
 /**
  * Immutable per-module configuration used when loading (and hot-reloading) a module:
- * the per-call fuel budget and the host functions the guest may import.
+ * fuel budget, wall-clock timeout, memory limit, maximum module size and host-function
+ * bindings.
  *
  * <p>Start from {@link #defaults()} and derive new instances with the {@code with...}
  * methods; instances are immutable and safe to share:
  * <pre>{@code
  * WasmModuleOptions options = WasmModuleOptions.defaults()
  *         .withFuelLimit(2_000_000)
+ *         .withTimeout(Duration.ofMillis(500))
+ *         .withMemoryLimitBytes(64L * 1024 * 1024)
  *         .withHostFunction("env", "host_add", (a, b) -> a + b);
  * try (WasmModule module = WasmCore.loadModule(Path.of("guest.wasm"), options)) {
  *     ...
  * }
  * }</pre>
  *
- * <p>{@link WasmModule#hotReload()} re-applies the same options (fuel budget and host
- * bindings) when it instantiates the replacement binary.
+ * <p>{@link WasmModule#hotReload()} re-applies the same options when it instantiates the
+ * replacement binary. When the options are passed to
+ * {@link WasmCore#compileModule(java.nio.file.Path, WasmModuleOptions)}, only
+ * {@link #maxModuleBytes()} is used for the compile step; all other settings take effect
+ * when {@link CompiledModule#newInstance(WasmModuleOptions)} is called.
  */
 public final class WasmModuleOptions {
 
     /** Default per-call fuel budget, in Wasmtime fuel units. */
     public static final long DEFAULT_FUEL_LIMIT = 10_000_000L;
 
-    private static final WasmModuleOptions DEFAULTS =
-            new WasmModuleOptions(DEFAULT_FUEL_LIMIT, List.of());
+    /** Default per-module linear-memory limit: 256 MiB. */
+    public static final long DEFAULT_MEMORY_LIMIT_BYTES = 256L * 1024 * 1024;
+
+    /** Largest allowed linear-memory limit: 4 GiB (the wasm32 address space). */
+    public static final long MAX_MEMORY_LIMIT_BYTES = 4L * 1024 * 1024 * 1024;
+
+    /** Default maximum size of a module accepted for compilation: 64 MiB. */
+    public static final long DEFAULT_MAX_MODULE_BYTES = 64L * 1024 * 1024;
+
+    /** Timeout value meaning "no wall-clock timeout". */
+    public static final long NO_TIMEOUT = 0L;
+
+    private static final WasmModuleOptions DEFAULTS = new WasmModuleOptions(
+            DEFAULT_FUEL_LIMIT,
+            DEFAULT_MEMORY_LIMIT_BYTES,
+            NO_TIMEOUT,
+            DEFAULT_MAX_MODULE_BYTES,
+            List.of());
 
     private final long fuelLimit;
+    private final long memoryLimitBytes;
+    private final long timeoutMillis;
+    private final long maxModuleBytes;
     private final List<HostFunctionBinding> hostFunctions;
 
-    private WasmModuleOptions(long fuelLimit, List<HostFunctionBinding> hostFunctions) {
+    private WasmModuleOptions(
+            long fuelLimit,
+            long memoryLimitBytes,
+            long timeoutMillis,
+            long maxModuleBytes,
+            List<HostFunctionBinding> hostFunctions) {
         this.fuelLimit = fuelLimit;
+        this.memoryLimitBytes = memoryLimitBytes;
+        this.timeoutMillis = timeoutMillis;
+        this.maxModuleBytes = maxModuleBytes;
         this.hostFunctions = hostFunctions;
     }
 
     /**
-     * Returns the default configuration: {@link #DEFAULT_FUEL_LIMIT} fuel units per call
-     * and no host functions.
+     * Returns the default configuration: {@link #DEFAULT_FUEL_LIMIT} fuel units per call,
+     * a {@link #DEFAULT_MEMORY_LIMIT_BYTES} linear-memory limit, no wall-clock timeout, a
+     * {@link #DEFAULT_MAX_MODULE_BYTES} input limit and no host functions.
      *
      * @return the shared default options
      */
@@ -55,6 +90,36 @@ public final class WasmModuleOptions {
      */
     public long fuelLimit() {
         return fuelLimit;
+    }
+
+    /**
+     * Returns the maximum number of bytes of linear memory the guest may allocate.
+     *
+     * @return memory limit in bytes
+     */
+    public long memoryLimitBytes() {
+        return memoryLimitBytes;
+    }
+
+    /**
+     * Returns the per-call wall-clock timeout in milliseconds, or {@link #NO_TIMEOUT}
+     * ({@code 0}) when no timeout is configured.
+     *
+     * @return timeout in milliseconds, {@code 0} for none
+     */
+    public long timeoutMillis() {
+        return timeoutMillis;
+    }
+
+    /**
+     * Returns the maximum accepted size of a WebAssembly module (binary or WAT text)
+     * for compilation. Compilation runs on the host and is not covered by fuel or
+     * epoch interruption, so this bounds the work a huge input can cause.
+     *
+     * @return maximum module size in bytes
+     */
+    public long maxModuleBytes() {
+        return maxModuleBytes;
     }
 
     /**
@@ -77,7 +142,86 @@ public final class WasmModuleOptions {
         if (fuelLimit <= 0) {
             throw new IllegalArgumentException("fuelLimit must be positive, got " + fuelLimit);
         }
-        return new WasmModuleOptions(fuelLimit, hostFunctions);
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
+    }
+
+    /**
+     * Returns a copy of these options with a different linear-memory limit.
+     *
+     * <p>The limit applies both to the module's initial memory (a module that needs more
+     * fails to load with {@link WasmLoadException}) and to {@code memory.grow} at run
+     * time (growing beyond the limit traps with {@link WasmTrapException.TrapKind#OUT_OF_MEMORY}).
+     *
+     * @param memoryLimitBytes allowed linear memory in bytes, from 1 to {@link #MAX_MEMORY_LIMIT_BYTES}
+     * @return updated options (this instance is not modified)
+     * @throws IllegalArgumentException if the limit is out of range
+     */
+    public WasmModuleOptions withMemoryLimitBytes(long memoryLimitBytes) {
+        if (memoryLimitBytes <= 0 || memoryLimitBytes > MAX_MEMORY_LIMIT_BYTES) {
+            throw new IllegalArgumentException("memoryLimitBytes must be between 1 and "
+                    + MAX_MEMORY_LIMIT_BYTES + ", got " + memoryLimitBytes);
+        }
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
+    }
+
+    /**
+     * Returns a copy of these options with a per-call wall-clock timeout.
+     *
+     * <p>Timeouts are enforced through Wasmtime epoch interruption and are noticed within
+     * roughly 10 ms of the deadline. A call that exceeds the deadline fails with
+     * {@link WasmTimeoutException}; the module remains usable. Sub-millisecond timeouts
+     * are rounded up to 1 ms.
+     *
+     * @param timeout positive duration allowed per guest call
+     * @return updated options (this instance is not modified)
+     * @throws NullPointerException     if {@code timeout} is {@code null}
+     * @throws IllegalArgumentException if {@code timeout} is zero or negative
+     */
+    public WasmModuleOptions withTimeout(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must be positive, got " + timeout);
+        }
+        long millis;
+        try {
+            millis = Math.max(1L, timeout.toMillis());
+        } catch (ArithmeticException overflow) {
+            millis = Long.MAX_VALUE;
+        }
+        return withTimeoutMillis(millis);
+    }
+
+    /**
+     * Returns a copy of these options with a per-call wall-clock timeout in milliseconds.
+     *
+     * @param timeoutMillis timeout per call in milliseconds; {@link #NO_TIMEOUT} ({@code 0})
+     *                      disables the timeout
+     * @return updated options (this instance is not modified)
+     * @throws IllegalArgumentException if {@code timeoutMillis} is negative
+     */
+    public WasmModuleOptions withTimeoutMillis(long timeoutMillis) {
+        if (timeoutMillis < 0) {
+            throw new IllegalArgumentException("timeoutMillis must not be negative, got " + timeoutMillis);
+        }
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
+    }
+
+    /**
+     * Returns a copy of these options with a different maximum accepted module size.
+     *
+     * <p>Modules (binary or WAT text) larger than this limit are rejected with a
+     * {@link WasmLoadException} before compilation, which bounds the host CPU and memory a
+     * huge input can consume. The limit applies to load, hot reload and compile.
+     *
+     * @param maxModuleBytes positive maximum module size in bytes
+     * @return updated options (this instance is not modified)
+     * @throws IllegalArgumentException if {@code maxModuleBytes} is zero or negative
+     */
+    public WasmModuleOptions withMaxModuleBytes(long maxModuleBytes) {
+        if (maxModuleBytes <= 0) {
+            throw new IllegalArgumentException("maxModuleBytes must be positive, got " + maxModuleBytes);
+        }
+        return new WasmModuleOptions(fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, hostFunctions);
     }
 
     /**
@@ -92,7 +236,8 @@ public final class WasmModuleOptions {
         List<HostFunctionBinding> updated = new ArrayList<>(hostFunctions.size() + 1);
         updated.addAll(hostFunctions);
         updated.add(binding);
-        return new WasmModuleOptions(fuelLimit, List.copyOf(updated));
+        return new WasmModuleOptions(
+                fuelLimit, memoryLimitBytes, timeoutMillis, maxModuleBytes, List.copyOf(updated));
     }
 
     /**
@@ -111,6 +256,10 @@ public final class WasmModuleOptions {
 
     @Override
     public String toString() {
-        return "WasmModuleOptions[fuelLimit=" + fuelLimit + ", hostFunctions=" + hostFunctions + "]";
+        return "WasmModuleOptions[fuelLimit=" + fuelLimit
+                + ", memoryLimitBytes=" + memoryLimitBytes
+                + ", timeoutMillis=" + timeoutMillis
+                + ", maxModuleBytes=" + maxModuleBytes
+                + ", hostFunctions=" + hostFunctions + "]";
     }
 }

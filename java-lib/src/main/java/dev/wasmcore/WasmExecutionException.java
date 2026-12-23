@@ -1,19 +1,27 @@
 package dev.wasmcore;
 
 /**
- * Thrown when a WebAssembly module cannot be loaded, reloaded or executed.
+ * Base class for every failure reported by WasmCore while loading, reloading or
+ * executing a WebAssembly module.
  *
- * <p>This single unchecked exception covers every guest-side failure:
+ * <p>More specific subclasses are thrown where the failure has a clear category:
  * <ul>
- *   <li>invalid or unsupported WebAssembly binaries,</li>
- *   <li>missing exports or exported functions with an unexpected signature,</li>
- *   <li>guest traps such as {@code unreachable} or integer division by zero,</li>
- *   <li>fuel exhaustion (runaway guest code such as an infinite loop),</li>
- *   <li>failures inside the native runtime itself, including caught native panics.</li>
+ *   <li>{@link WasmLoadException} – unreadable files, invalid binaries, missing imports,
+ *       initial memory over the limit, traps during instantiation,</li>
+ *   <li>{@link WasmTrapException} – guest traps, with {@link WasmTrapException#kind()} and
+ *       {@link WasmTrapException#functionName()},</li>
+ *   <li>{@link WasmFuelExhaustedException} – per-call fuel budget exhausted,</li>
+ *   <li>{@link WasmTimeoutException} – per-call wall-clock timeout elapsed,</li>
+ *   <li>{@link WasmCancelledException} – cancelled via {@link WasmModule#cancel()},</li>
+ *   <li>{@link WasmHostException} – a Java host callback threw.</li>
  * </ul>
  *
- * <p>Traps and fuel exhaustion never corrupt the runtime: the module stays usable and
- * later calls start with a fresh fuel budget.
+ * <p>This base class itself is used for the remaining failures: missing exports or
+ * exported functions with an unexpected signature, unknown/closed handles, invalid
+ * arguments and failures inside the native runtime itself, including caught native panics.
+ *
+ * <p>Failures never corrupt the runtime: the module stays usable and later calls start
+ * with a fresh fuel budget and deadline.
  */
 public class WasmExecutionException extends RuntimeException {
 

@@ -64,6 +64,17 @@ val requireAllNatives: Boolean = providers.gradleProperty("requireAllNatives")
     .orElse(false)
     .get()
 
+/**
+ * Local iteration speed-up: `-PfastNativeBuild=true` builds the `release-fast` Cargo
+ * profile (no LTO, 16 codegen units) so changes to the runtime crate link in seconds
+ * instead of minutes. The default dev mode still uses the real `release` profile, and
+ * release/CI artifacts always come from `--release`.
+ */
+val fastNativeBuild: Boolean = providers.gradleProperty("fastNativeBuild")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+    .get()
+
 /** The five native runtime targets shipped by the universal JAR: platform directory to library file name. */
 val nativeTargets: List<Pair<String, String>> = listOf(
     "windows-x86_64" to "mc_wasm_runtime.dll",
@@ -110,15 +121,22 @@ val exampleWasmDir = rootProject.layout.projectDirectory.dir("example-wasm")
 // ---------------------------------------------------------------------------
 
 if (!skipCargoBuild) {
-    val cargoReleaseBinary = rustRuntimeDir.file("target/release/$hostNativeLibName")
+    val nativeProfile = if (fastNativeBuild) "release-fast" else "release"
+    val cargoArgs = if (fastNativeBuild) {
+        listOf("cargo", "build", "--profile", "release-fast")
+    } else {
+        listOf("cargo", "build", "--release")
+    }
+    val cargoReleaseBinary = rustRuntimeDir.file("target/$nativeProfile/$hostNativeLibName")
 
     val cargoBuildNative by tasks.registering(Exec::class) {
         group = "build"
-        description = "Compiles the WasmCore Rust runtime for $hostPlatform with `cargo build --release`."
+        description = "Compiles the WasmCore Rust runtime for $hostPlatform with `cargo build --profile $nativeProfile`."
         workingDir(rustRuntimeDir.asFile)
-        commandLine("cargo", "build", "--release")
+        commandLine(cargoArgs)
         inputs.files(rustRuntimeDir.file("Cargo.toml"), rustRuntimeDir.file("Cargo.lock"))
         inputs.dir(rustRuntimeDir.dir("src"))
+        inputs.property("nativeProfile", nativeProfile)
         outputs.file(cargoReleaseBinary)
     }
 
@@ -162,6 +180,10 @@ tasks.named<ProcessResources>("processResources") {
 
 val jarTask = tasks.named<Jar>("jar") {
     archiveBaseName.set("wasmcore")
+    // Reproducible archive: stable entry order and fixed timestamps, so identical sources
+    // produce a byte-identical JAR.
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
     manifest {
         attributes(
             // Clean JPMS module resolution on Forge/NeoForge.

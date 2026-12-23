@@ -10,7 +10,8 @@ import java.nio.file.Path;
 import java.util.Objects;
 
 /**
- * Entry point for loading WebAssembly modules through the WasmCore native runtime.
+ * Entry point for loading, compiling and instantiating WebAssembly modules through the
+ * WasmCore native runtime.
  *
  * <p>Example:
  * <pre>{@code
@@ -19,21 +20,27 @@ import java.util.Objects;
  * }
  * }</pre>
  *
- * <p>Per-module fuel budgets and Java host functions are configured with
+ * <p>Per-module limits and Java host functions are configured with
  * {@link WasmModuleOptions}:
  * <pre>{@code
  * WasmModuleOptions options = WasmModuleOptions.defaults()
  *         .withFuelLimit(2_000_000)
+ *         .withTimeout(Duration.ofMillis(500))
  *         .withHostFunction("env", "host_add", (a, b) -> a + b);
  * try (WasmModule module = WasmCore.loadModule(Path.of("guest.wasm"), options)) {
  *     int result = module.callInt("call_host_add", 20, 22);
  * }
  * }</pre>
  *
+ * <p>Modules that are embedded in a mod JAR can be loaded directly from memory with
+ * {@link #loadModule(byte[])}, and binaries that are instantiated repeatedly can be
+ * compiled once with {@link #compileModule(byte[])} and instantiated many times through
+ * {@link CompiledModule#newInstance(WasmModuleOptions)} without recompiling.
+ *
  * <p>The native runtime ({@code mc_wasm_runtime}) is extracted from the JAR and loaded
- * exactly once per class loader, on the first call to {@link #loadModule(Path)}.
- * Modules are referenced through opaque {@code long} handles owned by the native
- * runtime; Java code never handles native pointers.
+ * exactly once per class loader, on the first call to any method here. Modules are
+ * referenced through opaque {@code long} handles owned by the native runtime; Java code
+ * never handles native pointers.
  *
  * <p>WasmCore is a pure library: it has no dependency on Minecraft, Fabric, Quilt,
  * NeoForge or Forge APIs and can be used from any Java 21 application as well as from
@@ -44,15 +51,21 @@ public final class WasmCore {
     private WasmCore() {
     }
 
+    // ------------------------------------------------------------------
+    // loadModule(Path)
+    // ------------------------------------------------------------------
+
     /**
      * Reads, compiles and instantiates a WebAssembly module from disk with the default
      * options ({@link WasmModuleOptions#defaults()}).
      *
      * @param wasmPath path to a {@code .wasm} file (Wasmtime also accepts WAT text)
      * @return a handle to the loaded module; the caller owns it and must {@link WasmModule#close() close} it
-     * @throws WasmExecutionException        if the file cannot be read, is not valid WebAssembly,
-     *                                       cannot be instantiated (for example because an import
-     *                                       has no matching host function), or the native runtime fails
+     * @throws WasmLoadException             if the file cannot be read, is larger than the
+     *                                       configured limit, is not valid WebAssembly, or cannot
+     *                                       be instantiated (missing host binding, initial memory
+     *                                       over the limit, trapping start function, ...)
+     * @throws WasmExecutionException        if the native runtime fails in another way
      * @throws NullPointerException          if {@code wasmPath} is {@code null}
      * @throws UnsupportedOperationException if the current platform or architecture has no
      *                                       bundled native runtime (only on first load)
@@ -63,16 +76,19 @@ public final class WasmCore {
 
     /**
      * Reads, compiles and instantiates a WebAssembly module from disk with explicit
-     * options: a per-call fuel budget and the Java host functions the guest may import.
+     * options: per-call fuel budget, wall-clock timeout, linear-memory limit, maximum
+     * module size and the Java host functions the guest may import.
      *
-     * <p>The module is self-contained apart from the host functions declared in
-     * {@code options}; any other import is rejected with a {@link WasmExecutionException}.
+     * <p>The file is read from disk immediately; later {@link WasmModule#hotReload()}
+     * calls re-read the same path.
      *
      * @param wasmPath path to a {@code .wasm} file (Wasmtime also accepts WAT text)
-     * @param options  per-module fuel budget and host-function bindings
+     * @param options  per-module limits and host-function bindings
      * @return a handle to the loaded module; the caller owns it and must {@link WasmModule#close() close} it
-     * @throws WasmExecutionException        if the file cannot be read, is not valid WebAssembly,
-     *                                       cannot be instantiated, or the native runtime fails
+     * @throws WasmLoadException             if the file cannot be read, is too large, is not
+     *                                       valid WebAssembly, cannot be instantiated, or exceeds
+     *                                       the memory limit during instantiation
+     * @throws WasmExecutionException        if the native runtime fails in another way
      * @throws NullPointerException          if {@code wasmPath} or {@code options} is {@code null}
      * @throws UnsupportedOperationException if the current platform or architecture has no
      *                                       bundled native runtime (only on first load)
@@ -81,27 +97,162 @@ public final class WasmCore {
         Objects.requireNonNull(wasmPath, "wasmPath");
         Objects.requireNonNull(options, "options");
         Path absolutePath = wasmPath.toAbsolutePath().normalize();
-        byte[] wasmBytes = readModuleBytes(absolutePath);
+        return loadModuleInternal(absolutePath, readModuleBytes(absolutePath), options);
+    }
+
+    // ------------------------------------------------------------------
+    // loadModule(byte[])
+    // ------------------------------------------------------------------
+
+    /**
+     * Loads a WebAssembly module from memory with the default options, for example bytes
+     * read from a resource inside a mod JAR.
+     *
+     * <p>Modules loaded this way have no file to reload from: use
+     * {@link WasmModule#hotReload(byte[])} to swap in new bytes, or load from a
+     * {@link Path} to use {@link WasmModule#hotReload()}.
+     *
+     * @param wasmBytes the WebAssembly binary (or WAT text); the array is not retained
+     * @return a handle to the loaded module; the caller owns it and must {@link WasmModule#close() close} it
+     * @throws WasmLoadException             if the bytes are too large, not valid WebAssembly
+     *                                       or cannot be instantiated
+     * @throws WasmExecutionException        if the native runtime fails in another way
+     * @throws NullPointerException          if {@code wasmBytes} is {@code null}
+     * @throws UnsupportedOperationException if the current platform or architecture has no
+     *                                       bundled native runtime (only on first load)
+     */
+    public static WasmModule loadModule(byte[] wasmBytes) {
+        return loadModule(wasmBytes, WasmModuleOptions.defaults());
+    }
+
+    /**
+     * Loads a WebAssembly module from memory with explicit options. See
+     * {@link #loadModule(byte[])} and {@link #loadModule(Path, WasmModuleOptions)}.
+     *
+     * @param wasmBytes the WebAssembly binary (or WAT text); the array is not retained
+     * @param options   per-module limits and host-function bindings
+     * @return a handle to the loaded module; the caller owns it and must {@link WasmModule#close() close} it
+     * @throws WasmLoadException             if the bytes are too large, not valid WebAssembly
+     *                                       or cannot be instantiated
+     * @throws WasmExecutionException        if the native runtime fails in another way
+     * @throws NullPointerException          if {@code wasmBytes} or {@code options} is {@code null}
+     * @throws UnsupportedOperationException if the current platform or architecture has no
+     *                                       bundled native runtime (only on first load)
+     */
+    public static WasmModule loadModule(byte[] wasmBytes, WasmModuleOptions options) {
+        Objects.requireNonNull(wasmBytes, "wasmBytes");
+        Objects.requireNonNull(options, "options");
+        return loadModuleInternal(null, wasmBytes, options);
+    }
+
+    private static WasmModule loadModuleInternal(Path wasmPath, byte[] wasmBytes, WasmModuleOptions options) {
         NativeLoader.ensureLoaded();
         HostBindings bindings = HostBindings.of(options.hostFunctions());
         long handle = NativeBindings.load(
                 wasmBytes,
                 options.fuelLimit(),
+                options.timeoutMillis(),
+                options.memoryLimitBytes(),
+                options.maxModuleBytes(),
                 bindings.modules(),
                 bindings.names(),
                 bindings.callbacks());
-        return new WasmModule(absolutePath, handle, options);
+        return new WasmModule(wasmPath, handle, options);
+    }
+
+    // ------------------------------------------------------------------
+    // compileModule: compile once, instantiate many times
+    // ------------------------------------------------------------------
+
+    /**
+     * Compiles a WebAssembly module file once so that independent instances can be created
+     * from it with {@link CompiledModule#newInstance()} without recompiling.
+     *
+     * @param wasmPath path to a {@code .wasm} file (or WAT text)
+     * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
+     * @throws WasmLoadException             if the file cannot be read, is too large or is not
+     *                                       valid WebAssembly
+     * @throws WasmExecutionException        if the native runtime fails in another way
+     * @throws NullPointerException          if {@code wasmPath} is {@code null}
+     * @throws UnsupportedOperationException if the current platform or architecture has no
+     *                                       bundled native runtime (only on first load)
+     */
+    public static CompiledModule compileModule(Path wasmPath) {
+        return compileModule(wasmPath, WasmModuleOptions.defaults());
+    }
+
+    /**
+     * Compiles a WebAssembly module file once. Only
+     * {@link WasmModuleOptions#maxModuleBytes()} is taken from {@code options} for the
+     * compile step; limits and host bindings are supplied when instantiating through
+     * {@link CompiledModule#newInstance(WasmModuleOptions)}.
+     *
+     * @param wasmPath path to a {@code .wasm} file (or WAT text)
+     * @param options  options whose {@code maxModuleBytes} bounds the accepted input size
+     * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
+     * @throws WasmLoadException             if the file cannot be read, is too large or is not
+     *                                       valid WebAssembly
+     * @throws WasmExecutionException        if the native runtime fails in another way
+     * @throws NullPointerException          if {@code wasmPath} or {@code options} is {@code null}
+     * @throws UnsupportedOperationException if the current platform or architecture has no
+     *                                       bundled native runtime (only on first load)
+     */
+    public static CompiledModule compileModule(Path wasmPath, WasmModuleOptions options) {
+        Objects.requireNonNull(wasmPath, "wasmPath");
+        Objects.requireNonNull(options, "options");
+        return compileModuleInternal(readModuleBytes(wasmPath.toAbsolutePath().normalize()), options);
+    }
+
+    /**
+     * Compiles WebAssembly bytes once so that independent instances can be created from it
+     * with {@link CompiledModule#newInstance()} without recompiling.
+     *
+     * @param wasmBytes the WebAssembly binary (or WAT text)
+     * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
+     * @throws WasmLoadException             if the bytes are too large or not valid WebAssembly
+     * @throws WasmExecutionException        if the native runtime fails in another way
+     * @throws NullPointerException          if {@code wasmBytes} is {@code null}
+     * @throws UnsupportedOperationException if the current platform or architecture has no
+     *                                       bundled native runtime (only on first load)
+     */
+    public static CompiledModule compileModule(byte[] wasmBytes) {
+        return compileModule(wasmBytes, WasmModuleOptions.defaults());
+    }
+
+    /**
+     * Compiles WebAssembly bytes once. Only {@link WasmModuleOptions#maxModuleBytes()} is
+     * taken from {@code options} for the compile step.
+     *
+     * @param wasmBytes the WebAssembly binary (or WAT text)
+     * @param options   options whose {@code maxModuleBytes} bounds the accepted input size
+     * @return a compiled module; the caller owns it and must {@link CompiledModule#close() close} it
+     * @throws WasmLoadException             if the bytes are too large or not valid WebAssembly
+     * @throws WasmExecutionException        if the native runtime fails in another way
+     * @throws NullPointerException          if {@code wasmBytes} or {@code options} is {@code null}
+     * @throws UnsupportedOperationException if the current platform or architecture has no
+     *                                       bundled native runtime (only on first load)
+     */
+    public static CompiledModule compileModule(byte[] wasmBytes, WasmModuleOptions options) {
+        Objects.requireNonNull(wasmBytes, "wasmBytes");
+        Objects.requireNonNull(options, "options");
+        return compileModuleInternal(wasmBytes, options);
+    }
+
+    private static CompiledModule compileModuleInternal(byte[] wasmBytes, WasmModuleOptions options) {
+        NativeLoader.ensureLoaded();
+        long compiledHandle = NativeBindings.compile(wasmBytes, options.maxModuleBytes());
+        return new CompiledModule(compiledHandle);
     }
 
     /**
      * Reads all bytes of a module file, translating I/O failures into
-     * {@link WasmExecutionException}.
+     * {@link WasmLoadException}.
      */
     static byte[] readModuleBytes(Path wasmPath) {
         try {
             return Files.readAllBytes(wasmPath);
         } catch (IOException e) {
-            throw new WasmExecutionException("Failed to read WebAssembly module: " + wasmPath, e);
+            throw new WasmLoadException("Failed to read WebAssembly module: " + wasmPath, e);
         }
     }
 }

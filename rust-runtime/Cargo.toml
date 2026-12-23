@@ -16,7 +16,18 @@ crate-type = ["cdylib"]
 [dependencies]
 anyhow = "1.0.105"
 jni = "0.21"
-wasmtime = "52.0.1"
+# Only the Wasmtime features WasmCore actually uses: the Cranelift JIT compiler,
+# the synchronous runtime, std, WAT text parsing and anyhow error interop.
+# Wasmtime's default feature set additionally enables component-model, async,
+# GC, threads, stack-switching, caching, profiling, backtraces and debugging
+# builtins, which would noticeably bloat every bundled native library.
+wasmtime = { version = "52.0.1", default-features = false, features = [
+    "anyhow",
+    "cranelift",
+    "runtime",
+    "std",
+    "wat",
+] }
 
 [profile.release]
 # Keep the bundled JAR small without giving up Wasmtime's runtime performance:
@@ -27,3 +38,12 @@ wasmtime = "52.0.1"
 strip = true
 lto = "thin"
 codegen-units = 1
+
+# Fast development profile used by `./gradlew ... -PfastNativeBuild=true`: same
+# optimization level as release, but no LTO and parallel codegen units, so edits to
+# the runtime crate link in seconds instead of minutes. Never used for release artifacts.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false

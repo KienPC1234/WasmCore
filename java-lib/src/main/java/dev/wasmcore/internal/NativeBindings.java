@@ -6,13 +6,14 @@ import java.nio.ByteBuffer;
  * Raw JNI surface implemented by the Rust crate in {@code rust-runtime/}.
  *
  * <p><strong>Internal API.</strong> Use {@link dev.wasmcore.WasmCore},
- * {@link dev.wasmcore.WasmModule}, {@link dev.wasmcore.WasmModuleOptions} and
- * {@link dev.wasmcore.WasmHostFunction} instead of calling these methods directly.
+ * {@link dev.wasmcore.CompiledModule}, {@link dev.wasmcore.WasmModule},
+ * {@link dev.wasmcore.WasmModuleOptions} and {@link dev.wasmcore.WasmHostFunction}
+ * instead of calling these methods directly.
  *
  * <p>Every method returns a neutral value ({@code 0}, {@code false}, {@code null} or
- * nothing) and leaves a pending {@code dev.wasmcore.WasmExecutionException} in the
- * JVM when something goes wrong; the Rust side never panics across the JNI boundary.
- * The method names below must match the exported symbols in
+ * nothing) and leaves a pending typed {@code dev.wasmcore.WasmExecutionException}
+ * subclass in the JVM when something goes wrong; the Rust side never panics across the
+ * JNI boundary. The method names below must match the exported symbols in
  * {@code rust-runtime/src/lib.rs}
  * ({@code Java_dev_wasmcore_internal_NativeBindings_<method>}). None of the methods are
  * overloaded, so the JNI names need no signature mangling.
@@ -23,34 +24,43 @@ public final class NativeBindings {
     }
 
     /**
-     * Compiles and instantiates a module with the given per-call fuel budget and host
-     * callbacks, returning its handle ({@code 0} on failure).
+     * Compiles and instantiates a module with the given limits and host callbacks,
+     * returning its handle ({@code 0} on failure).
      *
-     * @param wasmBytes     the WebAssembly binary
-     * @param fuelLimit     positive per-call fuel budget
-     * @param hostModules   import module names, parallel to {@code hostNames}/{@code hostCallbacks}
-     * @param hostNames     import function names
-     * @param hostCallbacks Java objects with an {@code int invoke(int, int)} method
+     * @param wasmBytes        the WebAssembly binary (or WAT text)
+     * @param fuelLimit        positive per-call fuel budget
+     * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
+     * @param memoryLimitBytes linear-memory limit in bytes
+     * @param maxModuleBytes   maximum accepted module size in bytes
+     * @param hostModules      import module names, parallel to {@code hostNames}/{@code hostCallbacks}
+     * @param hostNames        import function names
+     * @param hostCallbacks    Java objects with an {@code int invoke(int, int)} method
      * @return a positive handle, or {@code 0} if an exception was thrown
      */
     public static native long load(
             byte[] wasmBytes,
             long fuelLimit,
+            long timeoutMillis,
+            long memoryLimitBytes,
+            long maxModuleBytes,
             String[] hostModules,
             String[] hostNames,
             Object[] hostCallbacks);
 
     /**
      * Compiles {@code wasmBytes} and atomically swaps it into the slot behind
-     * {@code handle}, re-applying the fuel budget and host callbacks. The old instance is
-     * dropped after the swap.
+     * {@code handle}, re-applying the limits and host callbacks. The old instance is
+     * dropped after the swap. In-flight calls on the handle are allowed to finish first.
      *
-     * @param handle        an existing module handle
-     * @param wasmBytes     the replacement WebAssembly binary
-     * @param fuelLimit     positive per-call fuel budget
-     * @param hostModules   import module names
-     * @param hostNames     import function names
-     * @param hostCallbacks Java objects with an {@code int invoke(int, int)} method
+     * @param handle           an existing module handle
+     * @param wasmBytes        the replacement WebAssembly binary (or WAT text)
+     * @param fuelLimit        positive per-call fuel budget
+     * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
+     * @param memoryLimitBytes linear-memory limit in bytes
+     * @param maxModuleBytes   maximum accepted module size in bytes
+     * @param hostModules      import module names
+     * @param hostNames        import function names
+     * @param hostCallbacks    Java objects with an {@code int invoke(int, int)} method
      * @return {@code true} if the instance was swapped, {@code false} if the handle is
      *         not loaded; {@code false} with a pending exception if compilation failed
      */
@@ -58,9 +68,50 @@ public final class NativeBindings {
             long handle,
             byte[] wasmBytes,
             long fuelLimit,
+            long timeoutMillis,
+            long memoryLimitBytes,
+            long maxModuleBytes,
             String[] hostModules,
             String[] hostNames,
             Object[] hostCallbacks);
+
+    /**
+     * Compiles a module without instantiating it and returns a compiled-module handle
+     * ({@code 0} on failure).
+     *
+     * @param wasmBytes      the WebAssembly binary (or WAT text)
+     * @param maxModuleBytes maximum accepted module size in bytes
+     * @return a positive compiled-module handle, or {@code 0} if an exception was thrown
+     */
+    public static native long compile(byte[] wasmBytes, long maxModuleBytes);
+
+    /**
+     * Instantiates a fresh, independent module from a compiled-module handle.
+     *
+     * @param compiledHandle   handle returned by {@link #compile(byte[], long)}
+     * @param fuelLimit        positive per-call fuel budget
+     * @param timeoutMillis    per-call wall-clock timeout in milliseconds ({@code 0} = none)
+     * @param memoryLimitBytes linear-memory limit in bytes
+     * @param hostModules      import module names
+     * @param hostNames        import function names
+     * @param hostCallbacks    Java objects with an {@code int invoke(int, int)} method
+     * @return a positive module handle, or {@code 0} if an exception was thrown
+     */
+    public static native long instantiateCompiled(
+            long compiledHandle,
+            long fuelLimit,
+            long timeoutMillis,
+            long memoryLimitBytes,
+            String[] hostModules,
+            String[] hostNames,
+            Object[] hostCallbacks);
+
+    /**
+     * Releases a compiled-module handle. Instances already created from it keep working.
+     *
+     * @param compiledHandle handle returned by {@link #compile(byte[], long)}
+     */
+    public static native void releaseCompiled(long compiledHandle);
 
     /**
      * Removes the module behind {@code handle} from the handle table and drops it.
@@ -69,6 +120,43 @@ public final class NativeBindings {
      * @param handle the handle to unload
      */
     public static native void unload(long handle);
+
+    /**
+     * Requests cancellation of the call currently running on {@code handle}. The epoch
+     * callback notices the flag within roughly 10 ms and the call fails with a
+     * {@code WasmCancelledException}. The flag is cleared at the start of the next call.
+     *
+     * @param handle the module handle
+     * @return {@code true} if the handle is loaded and the request was recorded
+     */
+    public static native boolean cancel(long handle);
+
+    /**
+     * Calls an exported {@code () -> ()} function.
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     */
+    public static native void callVoid(long handle, String funcName);
+
+    /**
+     * Calls an exported {@code () -> i32} function.
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     * @return the function result, or {@code 0} if an exception was thrown
+     */
+    public static native int callInt0(long handle, String funcName);
+
+    /**
+     * Calls an exported {@code (i32) -> i32} function.
+     *
+     * @param handle   the module handle
+     * @param funcName the exported function name
+     * @param a        the {@code i32} argument
+     * @return the function result, or {@code 0} if an exception was thrown
+     */
+    public static native int callInt1(long handle, String funcName, int a);
 
     /**
      * Calls an exported {@code (i32, i32) -> i32} function.
@@ -111,6 +199,43 @@ public final class NativeBindings {
      * @return {@code true} if the export exists; {@code false} otherwise (or on error)
      */
     public static native boolean hasExport(long handle, String name);
+
+    /**
+     * Copies bytes out of the module's exported linear memory ({@code memory}).
+     *
+     * @param handle the module handle
+     * @param offset wasm pointer (unsigned 32-bit address) to start reading at
+     * @param length number of bytes to read
+     * @return a new array with the bytes, or {@code null} if an exception was thrown
+     */
+    public static native byte[] readMemory(long handle, int offset, int length);
+
+    /**
+     * Copies bytes into the module's exported linear memory ({@code memory}).
+     *
+     * @param handle the module handle
+     * @param offset wasm pointer (unsigned 32-bit address) to start writing at
+     * @param data   bytes to write
+     */
+    public static native void writeMemory(long handle, int offset, byte[] data);
+
+    /**
+     * Returns the current size of the module's exported linear memory in bytes.
+     *
+     * @param handle the module handle
+     * @return the size in bytes, or {@code 0} if an exception was thrown
+     */
+    public static native long memorySize(long handle);
+
+    /**
+     * Calls the guest's {@code wasmcore_alloc(size) -> ptr} allocator.
+     *
+     * @param handle the module handle
+     * @param size   number of bytes to reserve (must not be negative)
+     * @return the wasm pointer returned by the guest allocator, or {@code 0} if an
+     *         exception was thrown
+     */
+    public static native int allocate(long handle, int size);
 
     /**
      * Calls an exported byte-buffer function {@code (i32, i32) -> i64} using the

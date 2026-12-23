@@ -10,7 +10,34 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Rust-only unit tests for the native runtime (no JVM required).
+  # ---------------------------------------------------------------------------
+  rust-tests:
+    name: Rust unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-runtime -> target"
+          key: rust-tests
+          cache-on-failure: false
+
+      - name: Run Rust unit tests
+        run: cargo test --locked --manifest-path rust-runtime/Cargo.toml
+
   # ---------------------------------------------------------------------------
   # 1. Build the native runtime (mc_wasm_runtime) for every supported platform.
   #    Each job uploads an artifact named `native-<platform>` containing one library.
@@ -48,13 +75,23 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
-      - name: Install Rust target
-        run: rustup target add ${{ matrix.target }}
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-runtime -> target"
+          cache-on-failure: false
 
       - name: Build release native runtime
         working-directory: rust-runtime
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Run Rust unit tests (Linux x86_64)
+        if: matrix.platform == 'linux-x86_64'
+        working-directory: rust-runtime
+        run: cargo test --locked --target ${{ matrix.target }}
 
       - name: Upload native artifact
         uses: actions/upload-artifact@v4
@@ -171,13 +208,16 @@ jobs:
           done
 
           # 3. No unexpanded ${version} placeholders in the metadata files.
-          if unzip -p "$JAR" fabric.mod.json META-INF/neoforge.mods.toml META-INF/mods.toml | grep -F '${version}'; then
+          METADATA="$(unzip -p "$JAR" fabric.mod.json META-INF/neoforge.mods.toml META-INF/mods.toml)"
+          if grep -F '${version}' <<< "$METADATA"; then
             echo "::error::Unexpanded version placeholder found in JAR metadata"
             exit 1
           fi
 
           # 4. Manifest must declare the JPMS module name for Forge/NeoForge.
-          if ! unzip -p "$JAR" META-INF/MANIFEST.MF | grep -q '^Automatic-Module-Name: dev.wasmcore'; then
+          #    Read into a variable first to avoid SIGPIPE with grep -q under pipefail.
+          MANIFEST="$(unzip -p "$JAR" META-INF/MANIFEST.MF | tr -d '\r')"
+          if ! grep -Fxq 'Automatic-Module-Name: dev.wasmcore' <<< "$MANIFEST"; then
             echo "::error::MANIFEST.MF is missing 'Automatic-Module-Name: dev.wasmcore'"
             exit 1
           fi
@@ -193,7 +233,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: wasmcore-jar
-          path: java-lib/build/libs/wasmcore-*.jar
+          path: |
+            java-lib/build/libs/wasmcore-*.jar
+            !java-lib/build/libs/wasmcore-*-sources.jar
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
@@ -220,8 +262,13 @@ jobs:
         run: |
           set -euo pipefail
           ls -l dist
+          EXPECTED_JAR="dist/wasmcore-${TAG#v}.jar"
+          if [ ! -f "$EXPECTED_JAR" ]; then
+            echo "::error::Expected $EXPECTED_JAR for tag $TAG (check Gradle project.version)"
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/wasmcore-*.jar --clobber
+            gh release upload "$TAG" "$EXPECTED_JAR" --clobber
           else
-            gh release create "$TAG" dist/wasmcore-*.jar --verify-tag --generate-notes --title "WasmCore $TAG"
+            gh release create "$TAG" "$EXPECTED_JAR" --verify-tag --generate-notes --title "WasmCore $TAG"
           fi
