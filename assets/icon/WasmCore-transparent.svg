@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">WasmCore</title>
+  <g id="wasm">
+    <path fill="#A54BFA" d="M24 82 52 66 80 82V158L100 144V114L128 98 156 114V144L176 158V82L204 66 232 82V192L182 224 128 188 74 224 24 192Z"/>
+    <path fill="#B55EFC" d="M24 82 52 98V210L24 192Z"/>
+    <path fill="#7816FC" d="M128 130 156 114V144L176 158V82L204 98 232 82V192L182 224 128 188Z"/>
+    <path fill="#6108ED" d="M204 98 232 82V192L204 210Z"/>
+    <path fill="#D3A6FF" d="M24 82 52 66 80 82 52 98ZM100 114 128 98 156 114 128 130ZM176 82 204 66 232 82 204 98Z"/>
+  </g>
+  <g id="core">
+    <path fill="#14F3C1" d="M102 44 128 29 154 44V74L128 89 102 74Z"/>
+    <path fill="#04D9A6" d="M128 59 154 44V74L128 89Z"/>
+    <path fill="#87FFDD" d="M102 44 128 29 154 44 128 59Z"/>
+  </g>
+</svg>

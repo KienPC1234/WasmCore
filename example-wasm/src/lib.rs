@@ -11,11 +11,14 @@
 //! # Exported ABI
 //!
 //! * `add(i32, i32) -> i32`, `trap_div(i32, i32) -> i32`,
-//!   `trap_unreachable(i32, i32) -> i32`, `spin_forever(i32, i32) -> i32`
-//!   – `callInt` surface.
-//! * `wasmcore_alloc(i32) -> i32` and `bytes_xor(i32, i32) -> i64` – `callBytes`
-//!   surface. `bytes_xor` XORs the input with a fixed key into a module-owned buffer
-//!   and returns `(ptr << 32) | len` pointing at the result.
+//!   `trap_unreachable(i32, i32) -> i32`, `spin_forever(i32, i32) -> i32`,
+//!   `count_loop(i32, i32) -> i32` – `callInt` surface.
+//! * `mul_i64(i64, i64) -> i64` – `callLong` surface.
+//! * `mid_f64(f64, f64) -> f64` – `callDouble` surface.
+//! * `wasmcore_alloc(i32) -> i32` and `bytes_xor(i32, i32) -> i64` – `callBytes` /
+//!   `callBytes`-with-direct-`ByteBuffer` surface. `bytes_xor` XORs the input with a
+//!   fixed key into a module-owned buffer and returns `(ptr << 32) | len` pointing at
+//!   the result.
 //! * `memory` is exported automatically by the `cdylib` crate type.
 
 use core::cell::RefCell;
@@ -57,6 +60,35 @@ pub extern "C" fn trap_div(a: i32, b: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn trap_unreachable(_a: i32, _b: i32) -> i32 {
     core::arch::wasm32::unreachable()
+}
+
+/// 64-bit wrapping multiplication (`callLong` surface).
+#[unsafe(no_mangle)]
+pub extern "C" fn mul_i64(a: i64, b: i64) -> i64 {
+    a.wrapping_mul(b)
+}
+
+/// Midpoint of two `f64` values (`callDouble` surface).
+#[unsafe(no_mangle)]
+pub extern "C" fn mid_f64(a: f64, b: f64) -> f64 {
+    (a + b) * 0.5
+}
+
+/// Counts from `0` to `iterations - 1` and returns `iterations`.
+///
+/// The loop is kept alive through optimization (`black_box`), so this export burns a
+/// predictable amount of fuel and is used by tests to observe the configured per-call
+/// fuel budget (`count_loop(10, 0) == 10`, while a large iteration count exhausts a
+/// small budget).
+#[unsafe(no_mangle)]
+pub extern "C" fn count_loop(iterations: i32, _b: i32) -> i32 {
+    let mut count = 0i32;
+    let mut index = 0i32;
+    while index < iterations {
+        count = black_box(count.wrapping_add(1));
+        index = index.wrapping_add(1);
+    }
+    count
 }
 
 /// Loops forever. Wasmtime's fuel metering turns this into a catchable trap.

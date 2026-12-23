@@ -254,9 +254,32 @@ val verifyJar by tasks.registering {
                 .map { it.name }
                 .toSet()
 
-            fun text(entry: String): String {
+            fun bytes(entry: String): ByteArray {
                 val zipEntry = zip.getEntry(entry) ?: throw IllegalStateException("Missing JAR entry: $entry")
-                return zip.getInputStream(zipEntry).use { it.readBytes().toString(Charsets.UTF_8) }
+                return zip.getInputStream(zipEntry).use { it.readBytes() }
+            }
+
+            fun text(entry: String): String = bytes(entry).toString(Charsets.UTF_8)
+
+            // Square PNG icon referenced by the loader metadata (Fabric/Quilt "icon",
+            // Forge/NeoForge "logoFile"): verify the PNG signature and IHDR dimensions.
+            fun verifyIcon(entry: String) {
+                check(entry in fileEntries) { "Missing icon in JAR: $entry" }
+                val data = bytes(entry)
+                val signature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+                check(data.size >= 24 && signature.indices.all { data[it] == signature[it] }) {
+                    "$entry is not a valid PNG file"
+                }
+                fun intAt(offset: Int): Int =
+                    ((data[offset].toInt() and 0xFF) shl 24) or
+                        ((data[offset + 1].toInt() and 0xFF) shl 16) or
+                        ((data[offset + 2].toInt() and 0xFF) shl 8) or
+                        (data[offset + 3].toInt() and 0xFF)
+                val width = intAt(16)
+                val height = intAt(20)
+                check(width > 0 && width == height) {
+                    "$entry must be a square PNG, got ${width}x${height}"
+                }
             }
 
             // ---- 1. Multi-loader metadata: present, version-expanded, parseable ----
@@ -283,6 +306,9 @@ val verifyJar by tasks.registering {
             check(fabric["license"] == "MIT") { "fabric.mod.json: license must be 'MIT', was '${fabric["license"]}'" }
             check(fabric["environment"] == "*") { "fabric.mod.json: environment must be '*', was '${fabric["environment"]}'" }
             check((fabric["description"] as? String)?.isNotBlank() == true) { "fabric.mod.json: description must not be empty" }
+            check(fabric["icon"] == "assets/wasmcore/icon.png") {
+                "fabric.mod.json: icon must be 'assets/wasmcore/icon.png', was '${fabric["icon"]}'"
+            }
             check(fabric["entrypoints"] == null) { "fabric.mod.json: a pure library mod must not declare entrypoints" }
             @Suppress("UNCHECKED_CAST")
             val custom = fabric["custom"] as? Map<String, Any?>
@@ -321,12 +347,19 @@ val verifyJar by tasks.registering {
                 check(mod.getString("displayName") == "WasmCore") {
                     "$name: displayName must be 'WasmCore', was '${mod.getString("displayName")}'"
                 }
+                check(mod.getString("logoFile") == "wasmcore.png") {
+                    "$name: logoFile must be 'wasmcore.png', was '${mod.getString("logoFile")}'"
+                }
                 check(!mod.getString("description").isNullOrBlank()) {
                     "$name: description must be a non-empty string"
                 }
             }
             verifyLoaderToml("META-INF/neoforge.mods.toml", neoforgeText)
             verifyLoaderToml("META-INF/mods.toml", forgeText)
+
+            // ---- Icons referenced by the metadata: Fabric/Quilt icon + Forge/NeoForge logo ----
+            verifyIcon("assets/wasmcore/icon.png")
+            verifyIcon("wasmcore.png")
 
             // ---- 2. Manifest attributes ----
             val manifestEntry = zip.getEntry("META-INF/MANIFEST.MF")
@@ -362,6 +395,7 @@ val verifyJar by tasks.registering {
             logger.lifecycle("verifyJar: ${file.name} OK")
             logger.lifecycle("  metadata : fabric.mod.json, META-INF/neoforge.mods.toml, META-INF/mods.toml (version=$expectedVersion, modId=wasmcore)")
             logger.lifecycle("  manifest : Automatic-Module-Name=dev.wasmcore, Implementation-Title=WasmCore, FMLModType=MOD")
+            logger.lifecycle("  icons    : assets/wasmcore/icon.png (Fabric/Quilt), wasmcore.png (Forge/NeoForge)")
             logger.lifecycle("  natives  : ${packagedNatives.joinToString(", ")}")
             if (!requireEveryNative) {
                 val notPackaged = allNativeEntries.filter { it !in fileEntries }

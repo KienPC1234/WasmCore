@@ -4,6 +4,7 @@
   "version": "${version}",
   "name": "WasmCore",
   "description": "Shared WebAssembly (Wasmtime) runtime library mod for Minecraft.",
+  "icon": "assets/wasmcore/icon.png",
   "authors": [
     "WasmCore Contributors"
   ],

@@ -14,18 +14,34 @@
 //!   which needs `&mut self` for every operation.
 //! * `reload` compiles the replacement outside any lock, then swaps it into the existing
 //!   slot under the map's write lock. A failed compile leaves the old instance untouched.
+//! * **Host functions**: Java callbacks are registered on the [`Linker`] under their
+//!   declared `(module, name)` as `(i32, i32) -> i32` functions. Each closure holds a JNI
+//!   global reference to the Java callback; guest invocations attach the current thread
+//!   to the JVM, call `invoke(int, int)`, and turn Java exceptions into wasm traps (which
+//!   surface as `WasmExecutionException` on the calling Java thread).
 //! * No Rust panic may cross the JNI boundary. Every export runs inside
-//!   [`catch_unwind`], and every error (bad WASM, missing export, trap, fuel exhaustion)
-//!   is surfaced as `dev.wasmcore.WasmExecutionException`.
+//!   [`catch_unwind`], and every error (bad WASM, missing export, trap, fuel exhaustion,
+//!   host-function failure) is surfaced as `dev.wasmcore.WasmExecutionException`.
 //!
-//! # Extension points (intentionally not implemented in Milestone 1)
+//! # Bulk data
 //!
-//! * **Host functions** – register them in [`build_linker`]; per-call host state belongs
-//!   in [`StoreData`].
-//! * **Shared `DirectByteBuffer`** – would add another `call*` export that reads/writes
-//!   guest memory directly instead of copying through `byte[]`.
-//! * **Per-module configuration** (fuel budget, timeouts via epoch interruption, WASI) –
-//!   [`WasmInstance::fuel_limit`] already carries the budget per instance.
+//! `callBytes` and `callBytesDirect` share one guest ABI (see [`WasmInstance::call_bytes`]).
+//! The former copies through `byte[]`; the latter reads the input from and writes the
+//! output straight into Java direct `ByteBuffer`s, avoiding intermediate Java/native
+//! copies (the data is still copied into/out of the guest's isolated linear memory).
+//!
+//! # Extension points
+//!
+//! * **Per-store host state** – [`StoreData`] is attached to every Wasmtime store and is
+//!   reachable from linker closures via `Caller<'_, StoreData>`.
+//! * **WASI / additional host APIs** – register them in [`build_linker`] alongside the
+//!   Java callbacks (e.g. a WASI preview1 implementation as an opt-in).
+//! * **Other host signatures** – [`invoke_java_host`] currently assumes
+//!   `(i32, i32) -> i32`; adding more signatures means a second linker registration path
+//!   and matching Java functional interfaces.
+//! * **Epoch-based wall-clock timeouts** – fuel bounds executed instructions; epoch
+//!   interruption would add a `Config::epoch_interruption(true)` ticker thread for
+//!   wall-clock limits.
 //!
 //! [Wasmtime]: https://wasmtime.dev
 
@@ -36,20 +52,17 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use anyhow::{Context, Result, anyhow, bail};
-use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jbyteArray, jint, jlong};
-use wasmtime::{Config, Engine, Instance, Linker, Memory, Module, Store, Trap};
+use jni::objects::{GlobalRef, JByteArray, JByteBuffer, JClass, JObjectArray, JString, JValue};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jbyteArray, jdouble, jint, jlong, jsize};
+use jni::{JNIEnv, JavaVM};
+use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, Trap};
 
 /// Fully-qualified JVM class name (slash-separated) used for every runtime failure.
 const EXCEPTION_CLASS: &str = "dev/wasmcore/WasmExecutionException";
 
-/// Fuel granted to one host-to-guest call. Execution halts with
-/// [`Trap::OutOfFuel`] once the budget is spent.
-///
-/// This is a safety valve, not a performance limit: legitimate calls simply need to
-/// stay under it. It is intentionally generous enough for typical workloads while
-/// still terminating a tight infinite loop in a few milliseconds.
+/// Fuel budget used by the Rust unit tests. The Java API always passes its own limit
+/// (`WasmModuleOptions.DEFAULT_FUEL_LIMIT` by default) through JNI.
+#[cfg(test)]
 const DEFAULT_FUEL_PER_CALL: u64 = 10_000_000;
 
 /// Handle value that means "no module". Real handles start at 1.
@@ -65,22 +78,34 @@ static INSTANCES: OnceLock<RwLock<HashMap<i64, Mutex<WasmInstance>>>> = OnceLock
 /// never accidentally address a newer module.
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
+/// The JVM the native library is loaded into. Captured on the first `load`/`reload` call
+/// and used by host-function closures to attach the calling thread and invoke Java.
+static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+
 /// Host state attached to each Wasmtime [`Store`].
 ///
-/// Milestone 1 has no host functions, so the state is empty. When host functions are
-/// added, anything they need to share with the guest (callback registries, log sinks,
-/// memory limits, ...) belongs here and is reachable through
-/// `Caller<'_, StoreData>` inside the closure registered in [`build_linker`].
+/// The built-in Java host functions keep their JNI global references in the linker
+/// closures themselves, so this type is currently empty. It is the designated place for
+/// state that future host APIs (WASI contexts, per-store limits, log sinks, ...) need to
+/// share with closures registered in [`build_linker`] via `Caller<'_, StoreData>`.
 #[derive(Default)]
 struct StoreData {}
+
+/// A Java host callback exposed to a guest module under `module.name`.
+struct HostFunctionSpec {
+    module: String,
+    name: String,
+    callback: GlobalRef,
+}
 
 /// A compiled, instantiated and fuel-enabled WebAssembly module.
 struct WasmInstance {
     store: Store<StoreData>,
     instance: Instance,
-    /// Fuel budget refilled before each call. Stored per instance so a future API can
-    /// configure it per module without touching the call paths.
+    /// Fuel budget refilled before each call (configured per module from Java).
     fuel_limit: u64,
+    /// Sorted names of every export of the module, for `hasExport` introspection.
+    export_names: Vec<String>,
 }
 
 impl WasmInstance {
@@ -108,12 +133,40 @@ impl WasmInstance {
             format!("failed to resolve export `{func_name}` with signature (i32, i32) -> i32")
         })?;
         from_wasmtime(func.call(&mut self.store, (a, b)))
-            .map_err(|error| classify_call_error(func_name, error))
+            .map_err(|error| classify_call_error(func_name, self.fuel_limit, error))
+    }
+
+    /// Calls an exported function with signature `(i64, i64) -> i64`.
+    fn call_long(&mut self, func_name: &str, a: i64, b: i64) -> Result<i64> {
+        self.refill_fuel()?;
+        let func = from_wasmtime(
+            self.instance
+                .get_typed_func::<(i64, i64), i64>(&mut self.store, func_name),
+        )
+        .with_context(|| {
+            format!("failed to resolve export `{func_name}` with signature (i64, i64) -> i64")
+        })?;
+        from_wasmtime(func.call(&mut self.store, (a, b)))
+            .map_err(|error| classify_call_error(func_name, self.fuel_limit, error))
+    }
+
+    /// Calls an exported function with signature `(f64, f64) -> f64`.
+    fn call_double(&mut self, func_name: &str, a: f64, b: f64) -> Result<f64> {
+        self.refill_fuel()?;
+        let func = from_wasmtime(
+            self.instance
+                .get_typed_func::<(f64, f64), f64>(&mut self.store, func_name),
+        )
+        .with_context(|| {
+            format!("failed to resolve export `{func_name}` with signature (f64, f64) -> f64")
+        })?;
+        from_wasmtime(func.call(&mut self.store, (a, b)))
+            .map_err(|error| classify_call_error(func_name, self.fuel_limit, error))
     }
 
     /// Calls an exported byte-buffer function.
     ///
-    /// # Byte-buffer ABI (Milestone 1)
+    /// # Byte-buffer ABI
     ///
     /// * The module exports linear memory as `memory`.
     /// * For non-empty input the module exports `wasmcore_alloc(len: i32) -> i32`, which
@@ -126,6 +179,44 @@ impl WasmInstance {
     /// Both pointers are treated as unsigned 32-bit offsets into linear memory and are
     /// bounds-checked by the host before any access.
     fn call_bytes(&mut self, func_name: &str, input: &[u8]) -> Result<Vec<u8>> {
+        let (output_ptr, output_len) = self.invoke_bytes(func_name, input)?;
+        if output_len == 0 {
+            return Ok(Vec::new());
+        }
+        let memory = self.memory()?;
+        let data = memory.data(&self.store);
+        Ok(data[output_ptr..output_ptr + output_len].to_vec())
+    }
+
+    /// Same guest ABI as [`Self::call_bytes`], but copies the output straight into
+    /// `output` and returns the number of bytes written.
+    ///
+    /// Fails if the guest's result does not fit in `output`.
+    fn call_bytes_into(
+        &mut self,
+        func_name: &str,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let (output_ptr, output_len) = self.invoke_bytes(func_name, input)?;
+        if output_len == 0 {
+            return Ok(0);
+        }
+        if output_len > output.len() {
+            bail!(
+                "output buffer is too small: module returned {output_len} bytes but the destination buffer has room for {}",
+                output.len()
+            );
+        }
+        let memory = self.memory()?;
+        let data = memory.data(&self.store);
+        output[..output_len].copy_from_slice(&data[output_ptr..output_ptr + output_len]);
+        Ok(output_len)
+    }
+
+    /// Runs the guest byte-buffer export and returns the validated `(ptr, len)` of its
+    /// output region inside linear memory.
+    fn invoke_bytes(&mut self, func_name: &str, input: &[u8]) -> Result<(usize, usize)> {
         let input_len = i32::try_from(input.len())
             .context("input buffer is too large for a WebAssembly i32 length")?;
 
@@ -142,7 +233,7 @@ impl WasmInstance {
                 "module does not export `wasmcore_alloc(i32) -> i32`, which is required to pass non-empty input bytes",
             )?;
             let ptr = from_wasmtime(alloc.call(&mut self.store, input_len))
-                .map_err(|error| classify_call_error("wasmcore_alloc", error))?;
+                .map_err(|error| classify_call_error("wasmcore_alloc", self.fuel_limit, error))?;
 
             let start = ptr as u32 as usize;
             let end = start
@@ -170,24 +261,29 @@ impl WasmInstance {
             format!("failed to resolve export `{func_name}` with signature (i32, i32) -> i64")
         })?;
         let packed = from_wasmtime(func.call(&mut self.store, (input_ptr, input_len)))
-            .map_err(|error| classify_call_error(func_name, error))?;
+            .map_err(|error| classify_call_error(func_name, self.fuel_limit, error))?;
 
         let (output_ptr, output_len) = unpack_buffer(packed);
         if output_len == 0 {
-            return Ok(Vec::new());
+            return Ok((0, 0));
         }
 
         let data = memory.data(&self.store);
         let end = output_ptr
             .checked_add(output_len)
             .context("output buffer address overflow")?;
-        let slice = data.get(output_ptr..end).ok_or_else(|| {
-            anyhow!(
+        if end > data.len() {
+            bail!(
                 "module returned an out-of-bounds output buffer (ptr={output_ptr}, len={output_len}, linear memory is {} bytes)",
                 data.len()
-            )
-        })?;
-        Ok(slice.to_vec())
+            );
+        }
+        Ok((output_ptr, output_len))
+    }
+
+    /// Returns whether the module exports a function or other item with this name.
+    fn has_export(&self, name: &str) -> bool {
+        self.export_names.iter().any(|export| export == name)
     }
 }
 
@@ -200,7 +296,7 @@ fn unpack_buffer(packed: i64) -> (usize, usize) {
 }
 
 // ---------------------------------------------------------------------------
-// Engine, linker and instantiation
+// Engine, JVM, linker and instantiation
 // ---------------------------------------------------------------------------
 
 /// Converts Wasmtime's own error type into [`anyhow::Error`].
@@ -230,14 +326,111 @@ fn engine() -> Result<&'static Engine> {
         .ok_or_else(|| anyhow!("Wasmtime engine was not initialized"))
 }
 
-/// Builds the [`Linker`] used to instantiate every module.
+/// Returns the process-wide JVM handle, capturing it from `env` on first use.
+fn java_vm(env: &mut JNIEnv) -> Result<&'static JavaVM> {
+    if let Some(vm) = JAVA_VM.get() {
+        return Ok(vm);
+    }
+    let created = env
+        .get_java_vm()
+        .context("failed to obtain the JavaVM handle")?;
+    let _ = JAVA_VM.set(created);
+    JAVA_VM
+        .get()
+        .ok_or_else(|| anyhow!("JavaVM handle was not initialized"))
+}
+
+/// Builds the [`Linker`] used to instantiate a module.
 ///
-/// **Extension point:** host functions are registered here (e.g.
-/// `linker.func_wrap("env", "log", |caller: Caller<'_, StoreData>, ptr: i32, len: i32| ...)`).
-/// Milestone 1 deliberately registers none, so a module that imports anything fails
-/// to instantiate with a clear `WasmExecutionException`.
-fn build_linker(engine: &Engine) -> Result<Linker<StoreData>> {
-    Ok(Linker::new(engine))
+/// Registers every Java host callback as an `(i32, i32) -> i32` function under its
+/// declared import name. **Extension point:** WASI or other native host APIs would be
+/// registered here as well.
+fn build_linker(engine: &Engine, host_functions: &[HostFunctionSpec]) -> Result<Linker<StoreData>> {
+    let mut linker: Linker<StoreData> = Linker::new(engine);
+    for spec in host_functions {
+        let qualified_name = format!("{}.{}", spec.module, spec.name);
+        let callback = spec.callback.clone();
+        let name_for_closure = qualified_name.clone();
+        from_wasmtime(linker.func_wrap(
+            &spec.module,
+            &spec.name,
+            move |_caller: Caller<'_, StoreData>, a: i32, b: i32| -> wasmtime::Result<i32> {
+                invoke_java_host(&callback, &name_for_closure, a, b)
+            },
+        ))
+        .with_context(|| format!("failed to register host function `{qualified_name}`"))?;
+    }
+    Ok(linker)
+}
+
+/// Invokes a Java host callback from inside a wasm call.
+///
+/// The current thread is already attached to the JVM (it entered through a native
+/// method), so `attach_current_thread` is cheap. Any Java exception is captured,
+/// cleared, and returned as a Wasmtime error so it traps the guest call and is reported
+/// as `WasmExecutionException` on the Java side.
+fn invoke_java_host(
+    callback: &GlobalRef,
+    qualified_name: &str,
+    a: i32,
+    b: i32,
+) -> wasmtime::Result<i32> {
+    let java_vm = JAVA_VM.get().ok_or_else(|| {
+        wasmtime::Error::msg(format!(
+            "host function `{qualified_name}` cannot run because the JVM handle is not initialized"
+        ))
+    })?;
+    let mut env = java_vm.attach_current_thread().map_err(|error| {
+        wasmtime::Error::msg(format!(
+            "host function `{qualified_name}` failed to attach to the JVM: {error}"
+        ))
+    })?;
+
+    let args = [JValue::Int(a), JValue::Int(b)];
+    match env.call_method(callback.as_obj(), "invoke", "(II)I", &args) {
+        Ok(value) => value.i().map_err(|error| {
+            wasmtime::Error::msg(format!(
+                "host function `{qualified_name}` returned an unexpected value: {error}"
+            ))
+        }),
+        Err(error) => {
+            if env.exception_check().unwrap_or(false) {
+                let description = take_pending_exception(&mut env);
+                Err(wasmtime::Error::msg(format!(
+                    "host function `{qualified_name}` threw {description}"
+                )))
+            } else {
+                Err(wasmtime::Error::msg(format!(
+                    "host function `{qualified_name}` failed: {error}"
+                )))
+            }
+        }
+    }
+}
+
+/// Clears the pending Java exception and returns a readable `toString()` description.
+fn take_pending_exception(env: &mut JNIEnv) -> String {
+    let throwable = match env.exception_occurred() {
+        Ok(throwable) => throwable,
+        Err(error) => {
+            let _ = env.exception_clear();
+            return format!("a Java exception (could not be read: {error})");
+        }
+    };
+    let _ = env.exception_clear();
+
+    let formatted: Option<String> = env
+        .call_method(&throwable, "toString", "()Ljava/lang/String;", &[])
+        .ok()
+        .and_then(|value| value.l().ok())
+        .and_then(|object| {
+            let string = JString::from(object);
+            env.get_string(&string).ok().map(|text| text.into())
+        });
+    match formatted {
+        Some(description) if !description.is_empty() => description,
+        _ => "a Java exception (no description)".to_owned(),
+    }
 }
 
 /// Compiles and instantiates `wasm_bytes` in a brand-new store.
@@ -245,19 +438,32 @@ fn build_linker(engine: &Engine) -> Result<Linker<StoreData>> {
 /// The module's `start` function (if any) runs during instantiation and is covered by
 /// the initial fuel budget. No lock is taken here, so compilation never blocks calls
 /// to other modules.
-fn instantiate(engine: &Engine, wasm_bytes: &[u8]) -> Result<WasmInstance> {
+fn instantiate(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    fuel_limit: u64,
+    host_functions: &[HostFunctionSpec],
+) -> Result<WasmInstance> {
+    if fuel_limit == 0 {
+        bail!("fuelLimit must be greater than zero");
+    }
     let module = from_wasmtime(Module::new(engine, wasm_bytes))
         .context("failed to compile WebAssembly module")?;
     let mut store = Store::new(engine, StoreData::default());
-    from_wasmtime(store.set_fuel(DEFAULT_FUEL_PER_CALL))
-        .context("failed to set the initial fuel budget")?;
-    let linker = build_linker(engine)?;
+    from_wasmtime(store.set_fuel(fuel_limit)).context("failed to set the initial fuel budget")?;
+    let linker = build_linker(engine, host_functions)?;
     let instance = from_wasmtime(linker.instantiate(&mut store, &module))
         .context("failed to instantiate WebAssembly module")?;
+    let mut export_names: Vec<String> = module
+        .exports()
+        .map(|export| export.name().to_owned())
+        .collect();
+    export_names.sort();
     Ok(WasmInstance {
         store,
         instance,
-        fuel_limit: DEFAULT_FUEL_PER_CALL,
+        fuel_limit,
+        export_names,
     })
 }
 
@@ -306,8 +512,12 @@ fn with_instance<T>(handle: i64, body: impl FnOnce(&mut WasmInstance) -> Result<
 }
 
 /// Compiles and instantiates `wasm_bytes`, stores it and returns a fresh handle.
-fn load_impl(wasm_bytes: &[u8]) -> Result<i64> {
-    let instance = instantiate(engine()?, wasm_bytes)?;
+fn load_impl(
+    wasm_bytes: &[u8],
+    fuel_limit: u64,
+    host_functions: &[HostFunctionSpec],
+) -> Result<i64> {
+    let instance = instantiate(engine()?, wasm_bytes, fuel_limit, host_functions)?;
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let mut map = write_instances();
     map.insert(handle, Mutex::new(instance));
@@ -318,7 +528,12 @@ fn load_impl(wasm_bytes: &[u8]) -> Result<i64> {
 ///
 /// Returns `Ok(false)` if the handle is not (or no longer) loaded. Compilation errors
 /// are returned as `Err` and leave the existing instance running and untouched.
-fn reload_impl(handle: i64, wasm_bytes: &[u8]) -> Result<bool> {
+fn reload_impl(
+    handle: i64,
+    wasm_bytes: &[u8],
+    fuel_limit: u64,
+    host_functions: &[HostFunctionSpec],
+) -> Result<bool> {
     if handle == INVALID_HANDLE {
         bail!("invalid module handle: {handle}");
     }
@@ -330,7 +545,7 @@ fn reload_impl(handle: i64, wasm_bytes: &[u8]) -> Result<bool> {
     }
 
     // Compile outside every lock: the old instance keeps serving calls meanwhile.
-    let replacement = instantiate(engine()?, wasm_bytes)?;
+    let replacement = instantiate(engine()?, wasm_bytes, fuel_limit, host_functions)?;
 
     let previous = {
         let map = write_instances();
@@ -365,8 +580,20 @@ fn call_int_impl(handle: i64, func_name: &str, a: i32, b: i32) -> Result<i32> {
     with_instance(handle, |instance| instance.call_int(func_name, a, b))
 }
 
+fn call_long_impl(handle: i64, func_name: &str, a: i64, b: i64) -> Result<i64> {
+    with_instance(handle, |instance| instance.call_long(func_name, a, b))
+}
+
+fn call_double_impl(handle: i64, func_name: &str, a: f64, b: f64) -> Result<f64> {
+    with_instance(handle, |instance| instance.call_double(func_name, a, b))
+}
+
 fn call_bytes_impl(handle: i64, func_name: &str, input: &[u8]) -> Result<Vec<u8>> {
     with_instance(handle, |instance| instance.call_bytes(func_name, input))
+}
+
+fn has_export_impl(handle: i64, name: &str) -> Result<bool> {
+    with_instance(handle, |instance| Ok(instance.has_export(name)))
 }
 
 // ---------------------------------------------------------------------------
@@ -374,18 +601,16 @@ fn call_bytes_impl(handle: i64, func_name: &str, input: &[u8]) -> Result<Vec<u8>
 // ---------------------------------------------------------------------------
 
 /// Turns a Wasmtime call failure into a self-describing error.
-fn classify_call_error(func_name: &str, error: anyhow::Error) -> anyhow::Error {
+fn classify_call_error(func_name: &str, fuel_limit: u64, error: anyhow::Error) -> anyhow::Error {
     // `Trap` is `Copy`; copying it out ends the borrow of `error` so the non-trap
     // branch can still attach context to the original error.
     let trap = error.downcast_ref::<Trap>().copied();
     match trap {
         Some(trap @ Trap::OutOfFuel) => anyhow!(
-            "WebAssembly fuel exhausted while calling `{func_name}`: execution exceeded the per-call fuel limit of {DEFAULT_FUEL_PER_CALL} units ({trap})"
+            "WebAssembly fuel exhausted while calling `{func_name}`: execution exceeded the per-call fuel limit of {fuel_limit} units ({trap})"
         ),
         Some(trap) => anyhow!("WebAssembly trap while calling `{func_name}`: {trap}"),
-        None => error.context(format!(
-            "failed while calling exported function `{func_name}`"
-        )),
+        None => error.context(format!("failed while calling exported function `{func_name}`")),
     }
 }
 
@@ -466,37 +691,259 @@ fn read_string(env: &mut JNIEnv, value: &JString) -> Result<String> {
     Ok(java_string.into())
 }
 
+fn parse_fuel_limit(fuel_limit: jlong) -> Result<u64> {
+    u64::try_from(fuel_limit)
+        .ok()
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| anyhow!("fuelLimit must be a positive number of fuel units, got {fuel_limit}"))
+}
+
+fn read_string_element(
+    env: &mut JNIEnv,
+    array: &JObjectArray,
+    index: jsize,
+    array_name: &str,
+) -> Result<String> {
+    let element = env
+        .get_object_array_element(array, index)
+        .with_context(|| format!("failed to read {array_name}[{index}]"))?;
+    if element.is_null() {
+        bail!("{array_name}[{index}] must not be null");
+    }
+    let string = JString::from(element);
+    let value = env
+        .get_string(&string)
+        .with_context(|| format!("failed to copy {array_name}[{index}] from the JVM"))?;
+    Ok(value.into())
+}
+
+/// Reads the parallel `hostModules` / `hostNames` / `hostCallbacks` arrays into specs.
+///
+/// Each callback is pinned with a JNI global reference so it stays reachable for as long
+/// as the linker closure (and therefore the module instance) can invoke it.
+fn read_host_functions(
+    env: &mut JNIEnv,
+    modules: &JObjectArray,
+    names: &JObjectArray,
+    callbacks: &JObjectArray,
+) -> Result<Vec<HostFunctionSpec>> {
+    if modules.is_null() || names.is_null() || callbacks.is_null() {
+        bail!(
+            "hostModules, hostNames and hostCallbacks must not be null (pass empty arrays when there are no host functions)"
+        );
+    }
+    let module_count = env
+        .get_array_length(modules)
+        .context("failed to read the hostModules length")? as usize;
+    let name_count = env
+        .get_array_length(names)
+        .context("failed to read the hostNames length")? as usize;
+    let callback_count = env
+        .get_array_length(callbacks)
+        .context("failed to read the hostCallbacks length")? as usize;
+    if module_count != name_count || name_count != callback_count {
+        bail!(
+            "hostModules, hostNames and hostCallbacks must have the same length (got {module_count}, {name_count}, {callback_count})"
+        );
+    }
+
+    let mut specs = Vec::with_capacity(module_count);
+    for index in 0..module_count {
+        let index = jsize::try_from(index).context("too many host functions")?;
+        let module = read_string_element(env, modules, index, "hostModules")?;
+        let name = read_string_element(env, names, index, "hostNames")?;
+        let callback = env
+            .get_object_array_element(callbacks, index)
+            .with_context(|| format!("failed to read hostCallbacks[{index}]"))?;
+        if callback.is_null() {
+            bail!("hostCallbacks[{index}] must not be null");
+        }
+        let callback = env
+            .new_global_ref(&callback)
+            .with_context(|| {
+                format!("failed to create a global reference for host function `{module}.{name}`")
+            })?;
+        specs.push(HostFunctionSpec {
+            module,
+            name,
+            callback,
+        });
+    }
+    Ok(specs)
+}
+
+fn direct_buffer_capacity(env: &JNIEnv, buffer: &JByteBuffer, label: &str) -> Result<usize> {
+    if buffer.is_null() {
+        bail!("{label} ByteBuffer must not be null");
+    }
+    env.get_direct_buffer_capacity(buffer).map_err(|_| {
+        anyhow!("{label} ByteBuffer must be a direct buffer (allocate one with ByteBuffer.allocateDirect)")
+    })
+}
+
+fn direct_buffer_address(env: &JNIEnv, buffer: &JByteBuffer, label: &str) -> Result<usize> {
+    env.get_direct_buffer_address(buffer)
+        .map(|address| address as usize)
+        .map_err(|_| {
+            anyhow!("{label} ByteBuffer must be a direct buffer (allocate one with ByteBuffer.allocateDirect)")
+        })
+}
+
+fn buffer_region(label: &str, offset: jint, length: jint) -> Result<(usize, usize)> {
+    let offset = usize::try_from(offset)
+        .map_err(|_| anyhow!("{label} offset must not be negative, got {offset}"))?;
+    let length = usize::try_from(length)
+        .map_err(|_| anyhow!("{label} length must not be negative, got {length}"))?;
+    Ok((offset, length))
+}
+
+/// Runs a byte-buffer export with the input read from and the output written to Java
+/// direct `ByteBuffer`s, using only the addresses returned by JNI (no intermediate
+/// `byte[]` copies).
+#[allow(clippy::too_many_arguments)]
+fn call_bytes_direct_impl(
+    env: &mut JNIEnv,
+    handle: i64,
+    func_name: &str,
+    input_buffer: &JByteBuffer,
+    input_offset: jint,
+    input_length: jint,
+    output_buffer: &JByteBuffer,
+    output_offset: jint,
+    output_length: jint,
+) -> Result<jint> {
+    let (input_offset, input_length) = buffer_region("input", input_offset, input_length)?;
+    let (output_offset, output_length) = buffer_region("output", output_offset, output_length)?;
+
+    let input_capacity = direct_buffer_capacity(env, input_buffer, "input")?;
+    let output_capacity = direct_buffer_capacity(env, output_buffer, "output")?;
+    let input_end = input_offset
+        .checked_add(input_length)
+        .context("input buffer range overflow")?;
+    if input_end > input_capacity {
+        bail!(
+            "input ByteBuffer range {input_offset}..{input_end} exceeds its capacity of {input_capacity} bytes"
+        );
+    }
+    let output_end = output_offset
+        .checked_add(output_length)
+        .context("output buffer range overflow")?;
+    if output_end > output_capacity {
+        bail!(
+            "output ByteBuffer range {output_offset}..{output_end} exceeds its capacity of {output_capacity} bytes"
+        );
+    }
+
+    // A zero-length region never dereferences the pointer, which also keeps
+    // zero-capacity direct buffers (whose address may be null) working.
+    let input_address = if input_length == 0 {
+        0
+    } else {
+        direct_buffer_address(env, input_buffer, "input")?
+    };
+    let output_address = if output_length == 0 {
+        0
+    } else {
+        direct_buffer_address(env, output_buffer, "output")?
+    };
+    let input_start = input_address
+        .checked_add(input_offset)
+        .context("input buffer address overflow")?;
+    let output_start = output_address
+        .checked_add(output_offset)
+        .context("output buffer address overflow")?;
+
+    // If the two regions overlap (for example the caller passes the same ByteBuffer for
+    // input and output), stage the input bytes first: Rust requires `&[u8]` and
+    // `&mut [u8]` to never alias. The guest already receives a copy in linear memory, so
+    // this only duplicates the host-side input for that call.
+    let overlaps = input_length > 0
+        && output_length > 0
+        && input_start < output_start + output_length
+        && output_start < input_start + input_length;
+
+    let written = if overlaps {
+        // SAFETY: Java guarantees the direct buffer memory at `input_start` is valid for
+        // `input_length` bytes for the duration of this native call.
+        let staged = unsafe { std::slice::from_raw_parts(input_start as *const u8, input_length) }.to_vec();
+        // SAFETY: same guarantee for the output region; `staged` is a separate allocation,
+        // so this mutable slice no longer aliases any Rust reference.
+        let output =
+            unsafe { std::slice::from_raw_parts_mut(output_start as *mut u8, output_length) };
+        with_instance(handle, |instance| {
+            instance.call_bytes_into(func_name, &staged, output)
+        })?
+    } else {
+        // SAFETY: Java guarantees both direct buffer regions are valid for the duration of
+        // this native call, and the overlap check above proved they do not alias.
+        let input: &[u8] = if input_length == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(input_start as *const u8, input_length) }
+        };
+        // SAFETY: as above; distinct, non-overlapping region.
+        let output: &mut [u8] = if output_length == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(output_start as *mut u8, output_length) }
+        };
+        with_instance(handle, |instance| {
+            instance.call_bytes_into(func_name, input, output)
+        })?
+    };
+
+    jint::try_from(written).context("module output is too large for a Java int")
+}
+
 // ---------------------------------------------------------------------------
 // JNI exports
 //
 // Names follow the JNI mangling scheme for `dev.wasmcore.internal.NativeBindings`:
 //   Java_<package>_<Class>_<method>
+// None of the native methods are overloaded, so no signature mangling is needed.
 // ---------------------------------------------------------------------------
 
-/// `static native long load(byte[] wasmBytes)`
+/// `static native long load(byte[] wasmBytes, long fuelLimit, String[] hostModules,
+/// String[] hostNames, Object[] hostCallbacks)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_load<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     wasm_bytes: JByteArray<'local>,
+    fuel_limit: jlong,
+    host_modules: JObjectArray<'local>,
+    host_names: JObjectArray<'local>,
+    host_callbacks: JObjectArray<'local>,
 ) -> jlong {
     jni_guard(&mut env, INVALID_HANDLE, |env| {
+        // Capture the JavaVM before any host closure can run.
+        let _ = java_vm(env)?;
         let bytes = read_bytes(env, &wasm_bytes)?;
-        load_impl(&bytes)
+        let fuel_limit = parse_fuel_limit(fuel_limit)?;
+        let host_functions = read_host_functions(env, &host_modules, &host_names, &host_callbacks)?;
+        load_impl(&bytes, fuel_limit, &host_functions)
     })
 }
 
-/// `static native boolean reload(long handle, byte[] wasmBytes)`
+/// `static native boolean reload(long handle, byte[] wasmBytes, long fuelLimit,
+/// String[] hostModules, String[] hostNames, Object[] hostCallbacks)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_reload<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
     wasm_bytes: JByteArray<'local>,
+    fuel_limit: jlong,
+    host_modules: JObjectArray<'local>,
+    host_names: JObjectArray<'local>,
+    host_callbacks: JObjectArray<'local>,
 ) -> jboolean {
     jni_guard(&mut env, JNI_FALSE, |env| {
+        let _ = java_vm(env)?;
         let bytes = read_bytes(env, &wasm_bytes)?;
-        Ok(if reload_impl(handle, &bytes)? {
+        let fuel_limit = parse_fuel_limit(fuel_limit)?;
+        let host_functions = read_host_functions(env, &host_modules, &host_names, &host_callbacks)?;
+        Ok(if reload_impl(handle, &bytes, fuel_limit, &host_functions)? {
             JNI_TRUE
         } else {
             JNI_FALSE
@@ -533,6 +980,56 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callInt<'local>
     })
 }
 
+/// `static native long callLong(long handle, String funcName, long a, long b)`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callLong<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    func_name: JString<'local>,
+    a: jlong,
+    b: jlong,
+) -> jlong {
+    jni_guard(&mut env, 0, |env| {
+        let func_name = read_string(env, &func_name)?;
+        call_long_impl(handle, &func_name, a, b)
+    })
+}
+
+/// `static native double callDouble(long handle, String funcName, double a, double b)`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callDouble<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    func_name: JString<'local>,
+    a: jdouble,
+    b: jdouble,
+) -> jdouble {
+    jni_guard(&mut env, 0.0, |env| {
+        let func_name = read_string(env, &func_name)?;
+        call_double_impl(handle, &func_name, a, b)
+    })
+}
+
+/// `static native boolean hasExport(long handle, String name)`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_hasExport<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    name: JString<'local>,
+) -> jboolean {
+    jni_guard(&mut env, JNI_FALSE, |env| {
+        let name = read_string(env, &name)?;
+        Ok(if has_export_impl(handle, &name)? {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        })
+    })
+}
+
 /// `static native byte[] callBytes(long handle, String funcName, byte[] input)`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytes<'local>(
@@ -555,8 +1052,41 @@ pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytes<'loca
     })
 }
 
+/// `static native int callBytesDirect(long handle, String funcName, ByteBuffer input,
+/// int inputOffset, int inputLength, ByteBuffer output, int outputOffset, int outputLength)`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wasmcore_internal_NativeBindings_callBytesDirect<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    func_name: JString<'local>,
+    input_buffer: JByteBuffer<'local>,
+    input_offset: jint,
+    input_length: jint,
+    output_buffer: JByteBuffer<'local>,
+    output_offset: jint,
+    output_length: jint,
+) -> jint {
+    jni_guard(&mut env, 0, |env| {
+        let func_name = read_string(env, &func_name)?;
+        call_bytes_direct_impl(
+            env,
+            handle,
+            &func_name,
+            &input_buffer,
+            input_offset,
+            input_length,
+            &output_buffer,
+            output_offset,
+            output_length,
+        )
+    })
+}
+
 // ---------------------------------------------------------------------------
-// Unit tests (no JVM required: Wasmtime compiles WAT text directly)
+// Unit tests (no JVM required: Wasmtime compiles WAT text directly).
+// Host-function callbacks are exercised end to end by the JUnit integration tests,
+// which are the only place a real JVM is available.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -593,6 +1123,22 @@ mod tests {
                 br $l)
             i32.const 0))"#;
 
+    const TYPED_WAT: &str = r#"(module
+        (func (export "mul64") (param i64 i64) (result i64)
+            local.get 0
+            local.get 1
+            i64.mul)
+        (func (export "mid") (param f64 f64) (result f64)
+            local.get 0
+            local.get 1
+            f64.add
+            f64.const 0.5
+            f64.mul)
+        (func (export "spin") (param i32 i32) (result i32)
+            (loop $l
+                br $l)
+            i32.const 0))"#;
+
     const ECHO_WAT: &str = r#"(module
         (memory (export "memory") 1)
         (func (export "wasmcore_alloc") (param i32) (result i32)
@@ -602,9 +1148,17 @@ mod tests {
                 (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
                 (i64.extend_i32_u (local.get $len)))))"#;
 
+    const IMPORT_WAT: &str = r#"(module
+        (import "env" "host_add" (func $host_add (param i32 i32) (result i32)))
+        (func (export "call_host") (param i32 i32) (result i32)
+            local.get 0
+            local.get 1
+            call $host_add))"#;
+
     #[test]
     fn load_call_and_unload() {
-        let handle = load_impl(ADD_WAT.as_bytes()).expect("module should load");
+        let handle = load_impl(ADD_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[])
+            .expect("module should load");
         assert!(handle > 0);
         assert_eq!(call_int_impl(handle, "add", 10, 32).unwrap(), 42);
 
@@ -618,8 +1172,8 @@ mod tests {
 
     #[test]
     fn handles_are_unique_and_independent() {
-        let first = load_impl(ADD_WAT.as_bytes()).unwrap();
-        let second = load_impl(ADD_PLUS_100_WAT.as_bytes()).unwrap();
+        let first = load_impl(ADD_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
+        let second = load_impl(ADD_PLUS_100_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
         assert_ne!(first, second);
         assert_eq!(call_int_impl(first, "add", 1, 2).unwrap(), 3);
         assert_eq!(call_int_impl(second, "add", 1, 2).unwrap(), 103);
@@ -629,7 +1183,7 @@ mod tests {
 
     #[test]
     fn missing_exports_and_bad_signatures_are_reported() {
-        let handle = load_impl(ADD_WAT.as_bytes()).unwrap();
+        let handle = load_impl(ADD_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
         let missing = format!("{:#}", call_int_impl(handle, "nope", 0, 0).unwrap_err());
         assert!(missing.contains("nope"), "{missing}");
         assert!(missing.contains("(i32, i32) -> i32"), "{missing}");
@@ -638,28 +1192,34 @@ mod tests {
 
     #[test]
     fn reload_swaps_the_instance_in_place() {
-        let handle = load_impl(ADD_WAT.as_bytes()).unwrap();
+        let handle = load_impl(ADD_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
         assert_eq!(call_int_impl(handle, "add", 1, 2).unwrap(), 3);
 
-        assert!(reload_impl(handle, ADD_PLUS_100_WAT.as_bytes()).unwrap());
+        assert!(reload_impl(
+            handle,
+            ADD_PLUS_100_WAT.as_bytes(),
+            DEFAULT_FUEL_PER_CALL,
+            &[]
+        )
+        .unwrap());
         assert_eq!(call_int_impl(handle, "add", 1, 2).unwrap(), 103);
 
         // A failed reload must leave the running instance untouched.
         let error = format!(
             "{:#}",
-            reload_impl(handle, b"this is not wasm").unwrap_err()
+            reload_impl(handle, b"this is not wasm", DEFAULT_FUEL_PER_CALL, &[]).unwrap_err()
         );
         assert!(error.contains("compile WebAssembly module"), "{error}");
         assert_eq!(call_int_impl(handle, "add", 1, 2).unwrap(), 103);
 
         // Reloading an unknown handle reports "not swapped" rather than failing.
         unload_impl(handle);
-        assert!(!reload_impl(handle, ADD_WAT.as_bytes()).unwrap());
+        assert!(!reload_impl(handle, ADD_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap());
     }
 
     #[test]
     fn traps_are_reported_and_the_instance_stays_usable() {
-        let handle = load_impl(TRAP_WAT.as_bytes()).unwrap();
+        let handle = load_impl(TRAP_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
 
         let divide = call_int_impl(handle, "div", 1, 0).unwrap_err().to_string();
         assert!(divide.contains("WebAssembly trap"), "{divide}");
@@ -676,7 +1236,7 @@ mod tests {
 
     #[test]
     fn fuel_limit_terminates_infinite_loops_and_is_refilled_per_call() {
-        let handle = load_impl(TRAP_WAT.as_bytes()).unwrap();
+        let handle = load_impl(TRAP_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
 
         let error = call_int_impl(handle, "spin", 0, 0).unwrap_err().to_string();
         assert!(error.contains("fuel exhausted"), "{error}");
@@ -693,14 +1253,67 @@ mod tests {
     }
 
     #[test]
+    fn custom_fuel_limit_is_applied_and_reported() {
+        let handle = load_impl(TYPED_WAT.as_bytes(), 1_000, &[]).unwrap();
+        let error = call_int_impl(handle, "spin", 0, 0).unwrap_err().to_string();
+        assert!(error.contains("fuel exhausted"), "{error}");
+        assert!(error.contains("limit of 1000 units"), "{error}");
+
+        // Other calls still start from the same (small) budget and succeed.
+        assert_eq!(call_long_impl(handle, "mul64", 6, 7).unwrap(), 42);
+        unload_impl(handle);
+
+        // A zero budget is rejected before instantiation.
+        let error = format!(
+            "{:#}",
+            load_impl(TYPED_WAT.as_bytes(), 0, &[]).unwrap_err()
+        );
+        assert!(error.contains("fuelLimit"), "{error}");
+    }
+
+    #[test]
+    fn typed_calls_handle_i64_and_f64() {
+        let handle = load_impl(TYPED_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
+        assert_eq!(
+            call_long_impl(handle, "mul64", 1_000_000_000, -3).unwrap(),
+            -3_000_000_000
+        );
+        assert_eq!(call_double_impl(handle, "mid", 2.0, 5.0).unwrap(), 3.5);
+
+        let wrong = format!("{:#}", call_long_impl(handle, "mid", 1, 2).unwrap_err());
+        assert!(wrong.contains("mid"), "{wrong}");
+        assert!(wrong.contains("(i64, i64) -> i64"), "{wrong}");
+
+        let wrong = format!("{:#}", call_double_impl(handle, "mul64", 1.0, 2.0).unwrap_err());
+        assert!(wrong.contains("(f64, f64) -> f64"), "{wrong}");
+        unload_impl(handle);
+    }
+
+    #[test]
+    fn has_export_reports_module_exports() {
+        let handle = load_impl(ADD_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
+        assert!(has_export_impl(handle, "add").unwrap());
+        assert!(!has_export_impl(handle, "missing").unwrap());
+
+        let echo = load_impl(ECHO_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
+        assert!(has_export_impl(echo, "memory").unwrap());
+        assert!(has_export_impl(echo, "echo").unwrap());
+        unload_impl(handle);
+        unload_impl(echo);
+    }
+
+    #[test]
     fn invalid_wasm_is_rejected() {
-        let error = format!("{:#}", load_impl(b"\0asm not really").unwrap_err());
+        let error = format!(
+            "{:#}",
+            load_impl(b"\0asm not really", DEFAULT_FUEL_PER_CALL, &[]).unwrap_err()
+        );
         assert!(error.contains("compile WebAssembly module"), "{error}");
     }
 
     #[test]
     fn call_bytes_writes_input_and_reads_the_packed_output() {
-        let handle = load_impl(ECHO_WAT.as_bytes()).unwrap();
+        let handle = load_impl(ECHO_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
 
         assert_eq!(
             call_bytes_impl(handle, "echo", b"hello wasm").unwrap(),
@@ -713,27 +1326,61 @@ mod tests {
     }
 
     #[test]
-    fn call_bytes_rejects_modules_without_the_required_exports() {
-        let handle = load_impl(ADD_WAT.as_bytes()).unwrap();
+    fn call_bytes_into_writes_to_the_provided_output_buffer() {
+        let handle = load_impl(ECHO_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
 
-        let error = format!(
-            "{:#}",
-            call_bytes_impl(handle, "echo", b"data").unwrap_err()
-        );
+        let mut output = [0u8; 16];
+        let written = with_instance(handle, |instance| {
+            instance.call_bytes_into("echo", b"hello", &mut output)
+        })
+        .unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(&output[..written], b"hello");
+
+        let mut too_small = [0u8; 2];
+        let error = with_instance(handle, |instance| {
+            instance.call_bytes_into("echo", b"hello", &mut too_small)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("too small"), "{error}");
+        assert!(error.contains('5'), "{error}");
+
+        let written = with_instance(handle, |instance| {
+            instance.call_bytes_into("echo", b"", &mut output)
+        })
+        .unwrap();
+        assert_eq!(written, 0);
+
+        unload_impl(handle);
+    }
+
+    #[test]
+    fn call_bytes_rejects_modules_without_the_required_exports() {
+        let handle = load_impl(ADD_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
+
+        let error = format!("{:#}", call_bytes_impl(handle, "echo", b"data").unwrap_err());
         assert!(error.contains("memory"), "{error}");
 
         let no_alloc = r#"(module
             (memory (export "memory") 1)
             (func (export "echo") (param i32 i32) (result i64) i64.const 0))"#;
-        let second = load_impl(no_alloc.as_bytes()).unwrap();
-        let error = format!(
-            "{:#}",
-            call_bytes_impl(second, "echo", b"data").unwrap_err()
-        );
+        let second = load_impl(no_alloc.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap();
+        let error = format!("{:#}", call_bytes_impl(second, "echo", b"data").unwrap_err());
         assert!(error.contains("wasmcore_alloc"), "{error}");
 
         unload_impl(handle);
         unload_impl(second);
+    }
+
+    #[test]
+    fn modules_with_imports_need_host_functions() {
+        let error = format!(
+            "{:#}",
+            load_impl(IMPORT_WAT.as_bytes(), DEFAULT_FUEL_PER_CALL, &[]).unwrap_err()
+        );
+        assert!(error.contains("instantiate WebAssembly module"), "{error}");
+        assert!(error.contains("host_add"), "{error}");
     }
 
     #[test]
@@ -754,5 +1401,16 @@ mod tests {
 
         let other: Box<dyn Any + Send> = Box::new(42u32);
         assert_eq!(panic_message(other.as_ref()), "unknown panic payload");
+    }
+
+    #[test]
+    fn buffer_region_validation() {
+        assert_eq!(buffer_region("input", 4, 8).unwrap(), (4, 8));
+        assert_eq!(buffer_region("input", 0, 0).unwrap(), (0, 0));
+        assert!(buffer_region("input", -1, 8).is_err());
+        assert!(buffer_region("output", 0, -1).is_err());
+        assert_eq!(parse_fuel_limit(1).unwrap(), 1);
+        assert!(parse_fuel_limit(0).is_err());
+        assert!(parse_fuel_limit(-5).is_err());
     }
 }

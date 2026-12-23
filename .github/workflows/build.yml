@@ -155,10 +155,17 @@ jobs:
             fi
           done
 
-          # 2. Multi-loader metadata and the manifest must be present.
-          for f in fabric.mod.json META-INF/neoforge.mods.toml META-INF/mods.toml META-INF/MANIFEST.MF; do
+          # 2. Multi-loader metadata, the manifest and the mod icons (Fabric/Quilt icon +
+          #    Forge/NeoForge logoFile) must be present.
+          for f in \
+            fabric.mod.json \
+            META-INF/neoforge.mods.toml \
+            META-INF/mods.toml \
+            META-INF/MANIFEST.MF \
+            assets/wasmcore/icon.png \
+            wasmcore.png; do
             if ! grep -Fxq "$f" <<< "$ENTRIES"; then
-              echo "::error::Missing metadata entry in JAR: $f"
+              echo "::error::Missing metadata or icon entry in JAR: $f"
               exit 1
             fi
           done
@@ -175,7 +182,8 @@ jobs:
             exit 1
           fi
 
-          # 5. Gradle's own verifier: JSON parsing, TOML structure, manifest attributes, all five natives.
+          # 5. Gradle's own verifier: JSON parsing, real TOML parsing, manifest attributes,
+          #    icon PNG validation and all five natives.
           ./gradlew verifyJar -PskipCargoBuild=true -PrequireAllNatives=true --console=plain
 
       - name: Run JUnit tests with the packaged Linux x86_64 native
@@ -187,3 +195,33 @@ jobs:
           name: wasmcore-jar
           path: java-lib/build/libs/wasmcore-*.jar
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3. Publish a GitHub Release with the universal JAR when a v* tag is pushed.
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package-jar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download universal JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: wasmcore-jar
+          path: dist
+
+      - name: Create or update the release for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/wasmcore-*.jar --clobber
+          else
+            gh release create "$TAG" dist/wasmcore-*.jar --verify-tag --generate-notes --title "WasmCore $TAG"
+          fi
