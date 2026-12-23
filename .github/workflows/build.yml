@@ -65,12 +65,12 @@ jobs:
             lib: libmc_wasm_runtime.so
             run_tests: true
           - platform: macos-aarch64
-            runner: macos-14
+            runner: macos-latest
             target: aarch64-apple-darwin
             lib: libmc_wasm_runtime.dylib
             run_tests: true
           - platform: macos-x86_64
-            runner: macos-14
+            runner: macos-latest
             target: x86_64-apple-darwin
             lib: libmc_wasm_runtime.dylib
             run_tests: false
