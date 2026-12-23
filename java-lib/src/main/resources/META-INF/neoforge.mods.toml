@@ -1,0 +1,15 @@
+# NeoForge metadata for WasmCore.
+#
+# WasmCore is a pure library mod: it has no entrypoints and does not reference
+# Minecraft or NeoForge classes. "lowcodefml" lets NeoForge load the JAR without a
+# @Mod class or a NeoForge API dependency. The version placeholder is expanded from
+# the Gradle project version by the processResources task.
+modLoader = "lowcodefml"
+loaderVersion = "[1,)"
+license = "MIT"
+
+[[mods]]
+modId = "wasmcore"
+version = "${version}"
+displayName = "WasmCore"
+description = "Shared WebAssembly (Wasmtime) runtime library mod."

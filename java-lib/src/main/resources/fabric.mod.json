@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "wasmcore",
+  "version": "${version}",
+  "name": "WasmCore",
+  "description": "Shared WebAssembly (Wasmtime) runtime library mod for Minecraft.",
+  "authors": [
+    "WasmCore Contributors"
+  ],
+  "license": "MIT",
+  "environment": "*",
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "java": ">=21"
+  },
+  "custom": {
+    "modmenu": {
+      "badges": [
+        "library"
+      ]
+    }
+  }
+}

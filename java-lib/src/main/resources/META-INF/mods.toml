@@ -1,0 +1,14 @@
+# Forge metadata for WasmCore (Minecraft 1.20.x and newer).
+#
+# Same setup as META-INF/neoforge.mods.toml: "lowcodefml" lets Forge load the JAR as a
+# library mod without a @Mod class or any Forge API dependency. The version placeholder
+# is expanded from the Gradle project version by the processResources task.
+modLoader = "lowcodefml"
+loaderVersion = "[1,)"
+license = "MIT"
+
+[[mods]]
+modId = "wasmcore"
+version = "${version}"
+displayName = "WasmCore"
+description = "Shared WebAssembly (Wasmtime) runtime library mod."

@@ -1,0 +1,29 @@
+[package]
+name = "wasmcore-runtime"
+version = "1.0.0"
+edition = "2024"
+description = "Native JNI runtime for WasmCore: embeds Wasmtime to run WebAssembly modules for Minecraft mods."
+license = "MIT"
+publish = false
+
+[lib]
+# Produces mc_wasm_runtime.dll / libmc_wasm_runtime.so / libmc_wasm_runtime.dylib,
+# matching the resource layout inside the WasmCore JAR:
+#   /natives/<os>-<arch>/<libName>
+name = "mc_wasm_runtime"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0.105"
+jni = "0.21"
+wasmtime = "52.0.1"
+
+[profile.release]
+# Keep the bundled JAR small without giving up Wasmtime's runtime performance:
+# - strip = true: remove debug info and non-exported symbols (JNI exports stay in
+#   the dynamic symbol table so the JVM can still resolve them).
+# - lto = "thin": cross-crate optimization with much lower build cost than "fat".
+# - codegen-units = 1: best inlining within each crate.
+strip = true
+lto = "thin"
+codegen-units = 1

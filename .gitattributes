@@ -1,0 +1,16 @@
+# Normalize text files to LF in the repository; keep Windows-only scripts CRLF so the
+# Gradle wrapper and CI behave identically on every platform.
+* text=auto eol=lf
+
+gradlew text eol=lf
+gradlew.bat text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary artifacts must never be converted or diffed as text.
+*.jar binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.wasm binary

@@ -1,0 +1,21 @@
+# Gradle / Java
+.gradle/
+build/
+java-lib/build/
+java-lib/.gradle/
+
+# Cargo build output
+rust-runtime/target/
+example-wasm/target/
+example-wasm/target-v2/
+
+# Native libraries copied from rust-runtime/target by the Gradle build.
+# They are generated artifacts: the JAR produced by `./gradlew jar` contains them.
+java-lib/src/main/resources/natives/
+
+# IDE / OS noise
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

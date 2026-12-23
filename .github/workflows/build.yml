@@ -1,0 +1,189 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build the native runtime (mc_wasm_runtime) for every supported platform.
+  #    Each job uploads an artifact named `native-<platform>` containing one library.
+  # ---------------------------------------------------------------------------
+  build-natives:
+    name: Build native (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib: mc_wasm_runtime.dll
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            lib: libmc_wasm_runtime.so
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            lib: libmc_wasm_runtime.so
+          - platform: macos-aarch64
+            runner: macos-14
+            target: aarch64-apple-darwin
+            lib: libmc_wasm_runtime.dylib
+          - platform: macos-x86_64
+            runner: macos-14
+            target: x86_64-apple-darwin
+            lib: libmc_wasm_runtime.dylib
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release native runtime
+        working-directory: rust-runtime
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: rust-runtime/target/${{ matrix.target }}/release/${{ matrix.lib }}
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 2. Assemble the universal JAR (all 5 native runtimes + multi-loader metadata),
+  #    verify its contents, run the JUnit suite on Linux x86_64, upload the JAR.
+  # ---------------------------------------------------------------------------
+  package-jar:
+    name: Package universal JAR
+    needs: build-natives
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Install Rust toolchain (example-wasm fixtures for tests)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      # Download each native artifact directly into java-lib/src/main/resources/natives/<platform>/
+      - name: Download native-windows-x86_64
+        uses: actions/download-artifact@v4
+        with:
+          name: native-windows-x86_64
+          path: java-lib/src/main/resources/natives/windows-x86_64
+
+      - name: Download native-linux-x86_64
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: java-lib/src/main/resources/natives/linux-x86_64
+
+      - name: Download native-linux-aarch64
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-aarch64
+          path: java-lib/src/main/resources/natives/linux-aarch64
+
+      - name: Download native-macos-x86_64
+        uses: actions/download-artifact@v4
+        with:
+          name: native-macos-x86_64
+          path: java-lib/src/main/resources/natives/macos-x86_64
+
+      - name: Download native-macos-aarch64
+        uses: actions/download-artifact@v4
+        with:
+          name: native-macos-aarch64
+          path: java-lib/src/main/resources/natives/macos-aarch64
+
+      - name: Show staged native libraries
+        run: ls -lR java-lib/src/main/resources/natives
+
+      - name: Build universal JAR (CI packaging mode)
+        run: ./gradlew jar -PskipCargoBuild=true --console=plain
+
+      - name: Verify universal JAR contents
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          JAR="$(find java-lib/build/libs -maxdepth 1 -name 'wasmcore-*.jar' ! -name '*-sources.jar' -print -quit)"
+          if [ -z "$JAR" ]; then
+            echo "::error::No universal JAR was produced in java-lib/build/libs"
+            exit 1
+          fi
+          echo "Inspecting $JAR"
+          ENTRIES="$(jar tf "$JAR")"
+          echo "$ENTRIES"
+
+          # 1. All five native libraries must exist at the standardized paths.
+          for f in \
+            natives/windows-x86_64/mc_wasm_runtime.dll \
+            natives/linux-x86_64/libmc_wasm_runtime.so \
+            natives/linux-aarch64/libmc_wasm_runtime.so \
+            natives/macos-x86_64/libmc_wasm_runtime.dylib \
+            natives/macos-aarch64/libmc_wasm_runtime.dylib; do
+            if ! grep -Fxq "$f" <<< "$ENTRIES"; then
+              echo "::error::Missing native library in JAR: $f"
+              exit 1
+            fi
+          done
+
+          # 2. Multi-loader metadata and the manifest must be present.
+          for f in fabric.mod.json META-INF/neoforge.mods.toml META-INF/mods.toml META-INF/MANIFEST.MF; do
+            if ! grep -Fxq "$f" <<< "$ENTRIES"; then
+              echo "::error::Missing metadata entry in JAR: $f"
+              exit 1
+            fi
+          done
+
+          # 3. No unexpanded ${version} placeholders in the metadata files.
+          if unzip -p "$JAR" fabric.mod.json META-INF/neoforge.mods.toml META-INF/mods.toml | grep -F '${version}'; then
+            echo "::error::Unexpanded version placeholder found in JAR metadata"
+            exit 1
+          fi
+
+          # 4. Manifest must declare the JPMS module name for Forge/NeoForge.
+          if ! unzip -p "$JAR" META-INF/MANIFEST.MF | grep -q '^Automatic-Module-Name: dev.wasmcore'; then
+            echo "::error::MANIFEST.MF is missing 'Automatic-Module-Name: dev.wasmcore'"
+            exit 1
+          fi
+
+          # 5. Gradle's own verifier: JSON parsing, TOML structure, manifest attributes, all five natives.
+          ./gradlew verifyJar -PskipCargoBuild=true -PrequireAllNatives=true --console=plain
+
+      - name: Run JUnit tests with the packaged Linux x86_64 native
+        run: ./gradlew test -PskipCargoBuild=true --console=plain
+
+      - name: Upload universal JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasmcore-jar
+          path: java-lib/build/libs/wasmcore-*.jar
+          if-no-files-found: error

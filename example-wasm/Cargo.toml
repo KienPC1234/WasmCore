@@ -1,0 +1,24 @@
+[package]
+name = "wasmcore-example"
+version = "0.1.0"
+edition = "2024"
+description = "Example WebAssembly module used by WasmCore's integration tests."
+license = "MIT"
+publish = false
+
+[lib]
+name = "wasmcore_example"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# "v2" produces a different binary with changed behaviour so tests can verify
+# hot-reload by swapping one .wasm for another in the same module slot.
+v2 = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
